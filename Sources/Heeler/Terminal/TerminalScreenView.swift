@@ -197,6 +197,10 @@ struct TerminalScreenView: UIViewRepresentable {
     /// drive remote scroll without holding the UIKit view itself.
     var scrollControl: TerminalScrollControl?
     var isLocalInputEnabled = true
+    /// Drops what the user types and presses without touching first
+    /// responder, while the terminal's own replies still reach the PTY: an
+    /// Agent detail's last frame stands in for this surface (#446).
+    var holdsUserInput = false
     /// Independent of keyboard mode: Composer still permits remote scrolling.
     var isRemoteScrollEnabled = true
     /// Applied before the first focus claim, including Agent tools handoffs.
@@ -250,6 +254,7 @@ struct TerminalScreenView: UIViewRepresentable {
         }
         view.setTextInputStyle(textInputStyle)
         view.setLocalInputEnabled(isLocalInputEnabled)
+        view.setUserInputHeld(holdsUserInput)
         view.setRemoteScrollEnabled(isRemoteScrollEnabled)
         view.setSurfaceVisible(true)
         reportDisplayColors()
@@ -335,6 +340,7 @@ struct TerminalScreenView: UIViewRepresentable {
             && (claimsKeyboard?() ?? false)
         view.setTextInputStyle(textInputStyle)
         view.setLocalInputEnabled(isLocalInputEnabled)
+        view.setUserInputHeld(holdsUserInput)
         view.setRemoteScrollEnabled(isRemoteScrollEnabled)
         if claimsKeyboardOnEnable, let keyboardHandoffID {
             DispatchQueue.main.async { [weak view, weak keyboardControl] in
@@ -864,6 +870,9 @@ final class HeelerTerminalView: UITerminalView, TerminalByteSink {
     private var hasPendingViewportSnapshot = false
     private var isViewportSnapshotHighFrequency = false
     private var lastReportedViewportText: String?
+    private var hasReportedReadableViewport: Bool {
+        lastReportedViewportText?.contains(where: { !$0.isWhitespace }) ?? false
+    }
     private var forcesNextViewportReport = false
     private(set) var isLocalInputEnabled = true
     private var isRemoteScrollEnabled = true
@@ -885,6 +894,10 @@ final class HeelerTerminalView: UITerminalView, TerminalByteSink {
     /// Presses whose began event was rewritten through armed modifiers, so
     /// Ghostty must not also see their ended/cancelled counterparts.
     private var pressesConsumedByArmedModifiers: Set<ObjectIdentifier> = []
+    /// Presses that began while user input was held; their releases are
+    /// held too, so Ghostty never sees a release for a press it never got.
+    private var pressesHeldFromTerminal: Set<ObjectIdentifier> = []
+    private(set) var holdsUserInput = false
     /// ⌘ presses sent past Ghostty to the scene's key commands. Their
     /// releases follow the same path, so Ghostty never sees a release for a
     /// press it never received.
@@ -1435,13 +1448,20 @@ final class HeelerTerminalView: UITerminalView, TerminalByteSink {
             viewportSnapshotDeadline = nil
             return
         }
+        // A surface that has shown nothing readable yet reports its first
+        // text promptly: an Agent detail's last frame waits on it (#446).
         let effectiveDelay = delay ?? (
-            isViewportSnapshotHighFrequency
+            isViewportSnapshotHighFrequency || !hasReportedReadableViewport
                 ? Self.viewportSnapshotJumpDelay
                 : Self.viewportSnapshotIdleDelay)
         let target = ContinuousClock.now + effectiveDelay
         if effectiveDelay == .zero {
             viewportSnapshotDeadline = target
+        } else if let existing = viewportSnapshotDeadline, !hasReportedReadableViewport {
+            // Until this surface has shown readable text, output that keeps
+            // coming must not keep pushing its first report away: an Agent
+            // detail waits on it to retire its last frame (#446).
+            viewportSnapshotDeadline = min(existing, target)
         } else if let existing = viewportSnapshotDeadline {
             if isViewportSnapshotHighFrequency {
                 viewportSnapshotDeadline = target
@@ -1587,6 +1607,26 @@ final class HeelerTerminalView: UITerminalView, TerminalByteSink {
         }
     }
 
+    func setUserInputHeld(_ isHeld: Bool) {
+        guard holdsUserInput != isHeld else { return }
+        holdsUserInput = isHeld
+        // A composition begun against the old screen is not sent later.
+        if isHeld { discardMarkedText() }
+    }
+
+    /// Drops the IME's composition without committing it: Ghostty commits
+    /// whatever is marked when it is unmarked, so it is emptied first.
+    private func discardMarkedText() {
+        guard markedTextRange != nil else { return }
+        super.setMarkedText("", selectedRange: NSRange(location: 0, length: 0))
+        super.unmarkText()
+    }
+
+    override func setMarkedText(_ markedText: String?, selectedRange: NSRange) {
+        guard !holdsUserInput else { return }
+        super.setMarkedText(markedText, selectedRange: selectedRange)
+    }
+
     func setRemoteScrollEnabled(_ isEnabled: Bool) {
         isRemoteScrollEnabled = isEnabled
         if !canScrollCurrentScreen {
@@ -1657,7 +1697,7 @@ final class HeelerTerminalView: UITerminalView, TerminalByteSink {
     }
 
     func requestPaste(_ text: String?) {
-        guard isLocalInputEnabled, let text else { return }
+        guard isLocalInputEnabled, !holdsUserInput, let text else { return }
         reliableInputDidBegin()
         recordCommittedText(text)
         callbackBridge.paste(text, bracketed: usesBracketedPaste)
@@ -1667,7 +1707,7 @@ final class HeelerTerminalView: UITerminalView, TerminalByteSink {
     /// and Shell treat Enter as PTY CR (`0x0D`), matching shortcut Enter and
     /// `AgentQuickKey.enter` — not LF.
     override func insertText(_ text: String) {
-        guard isLocalInputEnabled else { return }
+        guard isLocalInputEnabled, !holdsUserInput else { return }
         if consumeMatchingInsertEcho(text) {
             return
         }
@@ -1693,7 +1733,7 @@ final class HeelerTerminalView: UITerminalView, TerminalByteSink {
     /// ending at the caret are erased with one Backspace per character, which
     /// is what a remote line editor understands.
     override func replace(_ range: UITextRange, withText text: String) {
-        guard isLocalInputEnabled else { return }
+        guard isLocalInputEnabled, !holdsUserInput else { return }
         guard markedTextRange == nil,
               let range = range as? TerminalInputTextRange,
               range.location + range.length == textInputSelection.location
@@ -1720,6 +1760,10 @@ final class HeelerTerminalView: UITerminalView, TerminalByteSink {
     }
 
     override func unmarkText() {
+        guard !holdsUserInput else {
+            discardMarkedText()
+            return
+        }
         if let markedTextRange, let committed = text(in: markedTextRange) {
             recordCommittedText(committed)
         }
@@ -1736,7 +1780,7 @@ final class HeelerTerminalView: UITerminalView, TerminalByteSink {
         if consumeMatchingBackspaceEcho() {
             return
         }
-        guard isLocalInputEnabled else { return }
+        guard isLocalInputEnabled, !holdsUserInput else { return }
 
         // Ghostty already synchronizes marked-text deletion with UIKit. Raw
         // terminal deletion also changes the remote document, so it must send
@@ -1917,7 +1961,7 @@ final class HeelerTerminalView: UITerminalView, TerminalByteSink {
     }
 
     override func paste(_ sender: Any?) {
-        guard isLocalInputEnabled, let text = clipboard.string() else { return }
+        guard isLocalInputEnabled, !holdsUserInput, let text = clipboard.string() else { return }
 
         // The keyboard's clipboard suggestion invokes this standard action
         // directly, bypassing Ghostty's text-input handler. Tell UIKit about
@@ -1977,7 +2021,7 @@ final class HeelerTerminalView: UITerminalView, TerminalByteSink {
     }
 
     override func paste(itemProviders: [NSItemProvider]) {
-        guard isLocalInputEnabled else { return }
+        guard isLocalInputEnabled, !holdsUserInput else { return }
         for provider in itemProviders where provider.canLoadObject(ofClass: NSString.self) {
             provider.loadObject(ofClass: NSString.self) { [weak self] object, _ in
                 guard let text = object as? String else { return }
@@ -1990,7 +2034,7 @@ final class HeelerTerminalView: UITerminalView, TerminalByteSink {
     }
 
     override func canPaste(_ itemProviders: [NSItemProvider]) -> Bool {
-        isLocalInputEnabled
+        isLocalInputEnabled && !holdsUserInput
             && itemProviders.contains {
                 $0.canLoadObject(ofClass: NSString.self)
             }
@@ -1998,7 +2042,7 @@ final class HeelerTerminalView: UITerminalView, TerminalByteSink {
 
     override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
         if action == #selector(paste(_:)) {
-            return isLocalInputEnabled && clipboard.hasStrings()
+            return isLocalInputEnabled && !holdsUserInput && clipboard.hasStrings()
         }
         return super.canPerformAction(action, withSender: sender)
     }
@@ -2553,6 +2597,10 @@ final class HeelerTerminalView: UITerminalView, TerminalByteSink {
                 sceneCommands.insert(press)
                 continue
             }
+            if holdsUserInput {
+                pressesHeldFromTerminal.insert(ObjectIdentifier(press))
+                continue
+            }
             guard let step = Self.zoomShortcutStep(for: press) else {
                 if let key = press.key,
                     let physical = Self.physicalKey(
@@ -2603,6 +2651,7 @@ final class HeelerTerminalView: UITerminalView, TerminalByteSink {
             next?.pressesEnded(sceneCommands, with: event)
         }
         let forwarded = presses.subtracting(sceneCommands).filter { press in
+            guard pressesHeldFromTerminal.remove(ObjectIdentifier(press)) == nil else { return false }
             let consumed = forgetConsumedArmedModifierPress(press)
             endPhysicalKeyForArmedModifiers(token: ObjectIdentifier(press))
             return Self.zoomShortcutStep(for: press) == nil && !consumed
@@ -2620,6 +2669,7 @@ final class HeelerTerminalView: UITerminalView, TerminalByteSink {
         }
         var forwarded: Set<UIPress> = []
         for press in presses.subtracting(sceneCommands) {
+            guard pressesHeldFromTerminal.remove(ObjectIdentifier(press)) == nil else { continue }
             let consumed = forgetConsumedArmedModifierPress(press)
             cancelPhysicalKeyForArmedModifiers(token: ObjectIdentifier(press))
             if !consumed {
