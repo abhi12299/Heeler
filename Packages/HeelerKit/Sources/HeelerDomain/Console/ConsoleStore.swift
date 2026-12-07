@@ -158,6 +158,9 @@ package final class ConsoleStore {
     /// so a reconnect naturally invalidates, and evicted per Host on insert
     /// so stale generations cannot accumulate.
     @ObservationIgnored private var skillsCache: [SkillsCacheKey: [AgentSkill]] = [:]
+    /// Each Host's last Resume list. It outlives a reconnect, since the sheet
+    /// scans again behind it, and goes with the Host or a memory warning.
+    @ObservationIgnored package let resumeLists = ResumeListCache()
     private struct AccountDirectoriesCacheKey: Hashable {
         let hostID: Host.ID
         let generation: UInt64
@@ -615,6 +618,7 @@ package final class ConsoleStore {
             agentUsageStores.removeValue(forKey: id)?.invalidate()
             invalidateHostIntegrationCaches(for: id)
             hostAccountsStores.removeValue(forKey: id)
+            resumeLists.removeHost(id)
             widgetUsageRefreshes.removeValue(forKey: id)?.task.cancel()
             limitsPrewarmTasks.removeValue(forKey: id)?.task.cancel()
             terminalSnapshotRevisions[id] = nil
@@ -792,6 +796,7 @@ package final class ConsoleStore {
             store.shedInactiveMemory()
         }
         skillsCache.removeAll()
+        resumeLists.removeAll()
         agyModelsCache.removeAll()
         accountDirectoriesCache.removeAll()
         sessionUsageStores.removeAll()

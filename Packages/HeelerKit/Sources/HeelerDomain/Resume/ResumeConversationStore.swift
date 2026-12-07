@@ -91,6 +91,8 @@ package final class ResumeConversationStore {
             home = nil
             programFilter = nil
             resumeState = .idle
+            refreshFailures = [:]
+            showLastList()
         }
     }
 
@@ -103,6 +105,8 @@ package final class ResumeConversationStore {
     package private(set) var isReadingTitles = false
     package private(set) var home: String?
     package private(set) var resumeState: ResumeState = .idle
+    /// Why a program's scan failed while its last list stayed on screen.
+    private var refreshFailures: [ResumableProgram: String] = [:]
     private var loadGeneration = 0
     private var checkedPlatforms: Set<Host.ID> = []
 
@@ -112,6 +116,27 @@ package final class ResumeConversationStore {
         let choices = LaunchHostChoice.grouped(hosts)
         selectedHostID =
             recents.preferredHostID(in: hosts) ?? (choices.count == 1 ? choices.first?.servers.first?.id : nil)
+        showLastList()
+    }
+
+    /// Shows what this Host listed the last time the sheet was open, before
+    /// anything is asked of the Host. `load()` then scans behind it.
+    private func showLastList() {
+        guard let hostID = selectedHostID, case .reads(let programs) = availability,
+            let listings = lastListings(of: programs, on: hostID)
+        else { return }
+        self.listings = listings
+        readTitles = console.resumeLists.titles(on: hostID)
+        home = console.resumeLists.home(on: hostID)
+        accountNames = console.resumeLists.accountNames(on: hostID)
+    }
+
+    /// Nil when the Host's last list has no conversation to show, so a first
+    /// open, and one after an empty list, wait for the scan as before.
+    private func lastListings(of programs: [ResumableProgram], on hostID: Host.ID) -> [ResumableProgram: Listing]? {
+        let last = console.resumeLists.conversations(on: hostID)
+        guard programs.contains(where: { last[$0]?.isEmpty == false }) else { return nil }
+        return Dictionary(uniqueKeysWithValues: programs.map { ($0, last[$0].map(Listing.listed) ?? .loading) })
     }
 
     package var hostChoices: [LaunchHostChoice] { LaunchHostChoice.grouped(hosts) }
@@ -184,7 +209,10 @@ package final class ResumeConversationStore {
             listings = [:]
             return
         }
-        listings = Dictionary(uniqueKeysWithValues: programs.map { ($0, Listing.loading) })
+        refreshFailures = [:]
+        listings =
+            lastListings(of: programs, on: hostID)
+            ?? Dictionary(uniqueKeysWithValues: programs.map { ($0, Listing.loading) })
         let reader = HostConversationReader(files: console.chatHostFiles(for: hostID))
         let scanned = await reader.scannedConversations(of: programs)
         for (program, result) in scanned {
@@ -211,8 +239,17 @@ package final class ResumeConversationStore {
     ) {
         guard !Task.isCancelled, selectedHostID == hostID else { return }
         switch result {
-        case .success(let conversations): listings[program] = .listed(conversations)
-        case .failure(let error): listings[program] = .failed(Self.message(for: error))
+        case .success(let conversations):
+            listings[program] = .listed(conversations)
+            console.resumeLists.keep(conversations, of: program, on: hostID)
+        case .failure(let error):
+            // A scan that fails behind a list already showing leaves the list
+            // and says so beside it.
+            if case .listed = listings[program] {
+                refreshFailures[program] = Self.message(for: error)
+            } else {
+                listings[program] = .failed(Self.message(for: error))
+            }
         }
     }
 
@@ -223,7 +260,11 @@ package final class ResumeConversationStore {
         holders = found
         let home = try? await console.chatHostFiles(for: hostID).home()
         guard !Task.isCancelled, selectedHostID == hostID else { return }
-        self.home = home
+        // A read that fails keeps what the last list showed.
+        if let home {
+            self.home = home
+            console.resumeLists.keep(home: home, on: hostID)
+        }
         let accounts = console.hostAccountsStore(for: hostID)
         try? await accounts.load()
         guard !Task.isCancelled, selectedHostID == hostID else { return }
@@ -234,6 +275,7 @@ package final class ResumeConversationStore {
             }
         }
         accountNames = names
+        console.resumeLists.keep(accountNames: names, on: hostID)
     }
 
     package func reload() {
@@ -271,6 +313,7 @@ package final class ResumeConversationStore {
 
     package var failures: [ProgramFailure] {
         ResumableProgram.allCases.compactMap { program in
+            if let message = refreshFailures[program] { return ProgramFailure(program: program, message: message) }
             guard case .failed(let message) = listings[program] else { return nil }
             return ProgramFailure(program: program, message: message)
         }
@@ -332,6 +375,7 @@ package final class ResumeConversationStore {
             now: { Date() })
         guard !Task.isCancelled, selectedHostID == hostID else { return }
         readTitles[listed.id] = title ?? ""
+        if let title, !title.isEmpty { console.resumeLists.keep(title: title, of: listed.id, on: hostID) }
     }
 
     package var searchesUntitled: Bool {
@@ -499,5 +543,67 @@ package final class ResumeConversationStore {
         } catch {
             resumeState = .failed(listed.id, StartAgentStore.launchFailureMessage(for: error, starting: kind))
         }
+    }
+}
+
+/// Each Host's last Resume list, in memory only, so the sheet can show it
+/// again while it scans. A program holds at most `HostConversationReader.limit`
+/// rows, and a title is kept only while its row is.
+@MainActor
+package final class ResumeListCache {
+    private struct HostLists {
+        var conversations: [ResumableProgram: [ListedConversation]] = [:]
+        var titles: [ResumableConversation.ID: String] = [:]
+        var home: String?
+        var accountNames: [String: String] = [:]
+    }
+
+    private var hosts: [Host.ID: HostLists] = [:]
+
+    package init() {}
+
+    package func conversations(on hostID: Host.ID) -> [ResumableProgram: [ListedConversation]] {
+        hosts[hostID]?.conversations ?? [:]
+    }
+
+    package func titles(on hostID: Host.ID) -> [ResumableConversation.ID: String] {
+        hosts[hostID]?.titles ?? [:]
+    }
+
+    package func keep(_ conversations: [ListedConversation], of program: ResumableProgram, on hostID: Host.ID) {
+        var lists = hosts[hostID] ?? HostLists()
+        lists.conversations[program] = conversations
+        let listed = Set(lists.conversations.values.joined().map(\.id))
+        lists.titles = lists.titles.filter { listed.contains($0.key) }
+        hosts[hostID] = lists
+    }
+
+    package func home(on hostID: Host.ID) -> String? {
+        hosts[hostID]?.home
+    }
+
+    package func accountNames(on hostID: Host.ID) -> [String: String] {
+        hosts[hostID]?.accountNames ?? [:]
+    }
+
+    package func keep(home: String, on hostID: Host.ID) {
+        hosts[hostID, default: HostLists()].home = home
+    }
+
+    package func keep(accountNames: [String: String], on hostID: Host.ID) {
+        hosts[hostID, default: HostLists()].accountNames = accountNames
+    }
+
+    package func keep(title: String, of id: ResumableConversation.ID, on hostID: Host.ID) {
+        guard hosts[hostID]?.conversations.values.contains(where: { $0.contains { $0.id == id } }) == true else { return }
+        hosts[hostID]?.titles[id] = title
+    }
+
+    package func removeHost(_ hostID: Host.ID) {
+        hosts[hostID] = nil
+    }
+
+    package func removeAll() {
+        hosts.removeAll()
     }
 }
