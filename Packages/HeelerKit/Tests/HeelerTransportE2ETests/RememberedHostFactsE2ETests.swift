@@ -168,9 +168,12 @@ struct RememberedHostFactsE2ETests {
             environment: environment, logPath: logPath, directory: directory, pluginID: "heeler",
             listSeconds: 1)
         let quotedLog = try #require(RemoteShellPath.quotedAbsolute(logPath))
-        // The second connection's log reads: list started, dir asked, list ended.
+        // The second connection asked for the dir before the list ended, in
+        // either order with the list's start: its last three lines are those
+        // three, ending with `listed`.
         settings.agentDiscoveryCommand =
-            "/bin/sh -c '[ \"$(tail -n 3 \"$1\" | tr \"\\n\" \" \")\" = \"list dir listed \" ] && "
+            "/bin/sh -c '[ \"$(tail -n 1 \"$1\")\" = listed ] && "
+            + "[ \"$(tail -n 3 \"$1\" | sort | tr \"\\n\" \" \")\" = \"dir list listed \" ] && "
             + "printf \"__HEELER_AGENT_KIND__=codex\\n\"' order \(quotedLog)"
         settings.rememberedFacts = RememberedHostFacts()
 
