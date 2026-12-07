@@ -97,6 +97,12 @@ package final class RexConsoleProjection: ConsoleHostProjection {
     private let memory: HerdrCoreHostMemory
     private let gitGate: GitExecGate
     private var openCodeVersion: String?
+    /// Counts the looks for Agents in the order they start, and names the
+    /// one whose version is held, so a look answered late never takes back
+    /// what a later one found. A launch reads the version right after a form
+    /// opens on a remembered list, with no look of its own in between.
+    private var agentLooks: UInt64 = 0
+    private var openCodeVersionLook: UInt64 = 0
     /// Counts the times `openCodeVersion` was dropped: see the protocol.
     package private(set) var agentDetectionRevision: UInt64 = 0
     package private(set) var apiRevision: Int?
@@ -1242,6 +1248,8 @@ package final class RexConsoleProjection: ConsoleHostProjection {
     }
 
     package func availableAgentKinds() async throws -> [SupportedAgentKind] {
+        agentLooks &+= 1
+        let look = agentLooks
         if let server {
             await ensureCommandSchema(on: server)
         }
@@ -1255,7 +1263,10 @@ package final class RexConsoleProjection: ConsoleHostProjection {
         guard self.server == server, agentDetectionRevision == revision else {
             throw TransportError.rexServerGone
         }
-        openCodeVersion = found.openCodeVersion
+        if look > openCodeVersionLook {
+            openCodeVersion = found.openCodeVersion
+            openCodeVersionLook = look
+        }
         return found.kinds
     }
 

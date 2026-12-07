@@ -345,6 +345,76 @@ struct StartAgentDetectionCacheTests {
         #expect(gone.selectedAgentKind == .claude)
     }
 
+    @Test func aTemplatePickedBeforeTheShellFailedIsKeptWhenTheHostIsAskedAgain() async throws {
+        let detection = ScriptedDetection()
+        detection.templates[hostA.id] = [Self.template("review"), Self.template("ship")]
+        detection.kindsFailure = .sshUnreachable(detail: "no shell")
+        await form(detection).discoverAgents()
+
+        detection.isHeld = true
+        let stillFailing = form(detection)
+        var asking = Task { await stillFailing.discoverAgents() }
+        try await until("the ask reaches the Host") { detection.heldAsks == 1 }
+        stillFailing.selectedAgent = .template(Self.template("ship"))
+        detection.release()
+        await asking.value
+        guard case .failed = stillFailing.agentDiscoveryState else {
+            Issue.record("The open reads \(stillFailing.agentDiscoveryState)")
+            return
+        }
+
+        await stillFailing.rediscoverAgentsAfterReconnect()
+
+        guard case .failed = stillFailing.agentDiscoveryState else {
+            Issue.record("The retry reads \(stillFailing.agentDiscoveryState)")
+            return
+        }
+        #expect(stillFailing.selectedTemplate == Self.template("ship"))
+
+        detection.isHeld = true
+        let recovering = form(detection)
+        asking = Task { await recovering.discoverAgents() }
+        try await until("the ask reaches the Host") { detection.heldAsks == 1 }
+        recovering.selectedAgent = .template(Self.template("ship"))
+        detection.release()
+        await asking.value
+        detection.kindsFailure = nil
+        detection.kinds[hostA.id] = [.claude]
+
+        await recovering.rediscoverAgentsAfterReconnect()
+
+        #expect(recovering.agentDiscoveryState == .loaded)
+        #expect(recovering.availableAgentKinds == [.claude])
+        #expect(recovering.selectedTemplate == Self.template("ship"))
+        #expect(recovering.selectedAgentKind == nil)
+    }
+
+    @Test func aHostThatComesBackWhileItIsAskedIsAskedAgain() async throws {
+        let detection = ScriptedDetection()
+        detection.kinds[hostA.id] = [.claude, .codex]
+        await form(detection).discoverAgents()
+
+        detection.isHeld = true
+        let second = form(detection)
+        let asking = Task { await second.discoverAgents() }
+        try await until("the ask reaches the Host") { detection.heldAsks == 1 }
+        // The link the first ask went out on is gone; its answer, if any,
+        // is the old link's.
+        let again = Task { await second.rediscoverAgentsAfterReconnect() }
+        try await until("the second ask reaches the Host") { detection.heldAsks == 2 }
+        #expect(second.agentDiscoveryState == .loaded)
+        #expect(second.availableAgentKinds == [.claude, .codex])
+        #expect(second.isRefreshingAgents)
+
+        detection.kinds[hostA.id] = [.codex]
+        detection.release()
+        await asking.value
+        await again.value
+
+        #expect(second.availableAgentKinds == [.codex])
+        #expect(!second.isRefreshingAgents)
+    }
+
     @Test func anotherHostNeverOpensOnThisHostsAnswer() async throws {
         let detection = ScriptedDetection()
         detection.kinds[hostA.id] = [.claude, .codex]
@@ -760,9 +830,12 @@ struct RexAgentDetectionCacheTests {
             let server = FakeRexServer()
             await world.install(on: server)
             await server.answer("block_creator.list", with: .result(Self.shellCreators))
+            await world.installNewTerminal(on: server)
             servers.append(server)
         }
-        let connection = ScriptedRexHost(control: servers.map { .server($0) }, projects: projects)
+        let files = VirtualHostFiles(home: "/home/dev")
+        await files.makeDirectory("/home/dev/app")
+        let connection = ScriptedRexHost(control: servers.map { .server($0) }, files: files, projects: projects)
         let dialer = RexHostSessionDialer([connection])
         let host = Host(
             name: "Rex", address: "rex.example", username: "dev", serverKind: .rex,
@@ -809,6 +882,40 @@ struct RexAgentDetectionCacheTests {
         #expect(try await store.availableAgentKinds(on: host.id) == [.claude, .opencode])
 
         #expect(store.detectedAgents(on: host.id) == StartAgentStore.DetectedAgents(kinds: [.claude, .opencode]))
+    }
+
+    @Test func anAnswerReleasedLateNeverTakesBackTheVersionALaterAskFound() async throws {
+        let projects = ScriptedProjects()
+        let (store, host, server, _) = try await console(projects)
+        defer { store.setHosts([]) }
+        let hostID = host.id
+        let earlierGate = ScriptedTransportCallGate()
+        await projects.script(.init(kinds: [.claude], openCodeVersion: nil), gate: earlierGate)
+        let earlier = Task { try? await store.availableAgentKinds(on: hostID) }
+        await earlierGate.waitForEntry()
+        let laterGate = ScriptedTransportCallGate()
+        await projects.script(
+            .init(kinds: [.claude, .opencode], openCodeVersion: "opencode v2.2.5"), gate: laterGate)
+        let later = Task { try? await store.availableAgentKinds(on: hostID) }
+        await laterGate.waitForEntry()
+
+        await laterGate.open()
+        #expect(await later.value == [.claude, .opencode])
+        await earlierGate.open()
+        #expect(await earlier.value == [.claude])
+
+        #expect(store.detectedAgents(on: hostID)?.kinds == [.claude, .opencode])
+        _ = try await store.startAgent(
+            AgentLaunchRequest(
+                kind: "opencode", name: "opencode", workspaceID: "session:studio", cwd: "/home/dev/app"),
+            on: hostID)
+        let made = try #require(await server.requests.last { $0.method == RexNewTerminal.newWindowMethod })
+        let command = made.payload?["layout"]?["block"]?["options"]?["command"]
+        guard case .array(let arguments)? = command else {
+            Issue.record("The launch carried no command: \(made.text)")
+            return
+        }
+        #expect(arguments.contains(.string("-s")), "\(made.text)")
     }
 
     @Test func anAnswerHeldAcrossAReplacedLinkIsNoAnswer() async throws {

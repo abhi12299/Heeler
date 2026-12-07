@@ -370,10 +370,14 @@ package final class StartAgentStore {
 
     package func rediscoverAgentsAfterReconnect() async {
         guard selectedServerAvailability.isReady else { return }
-        if case .failed = agentDiscoveryState {
-            await discoverAgents()
-        } else if agentRefreshFailed, agentDiscoveryState == .loaded, let hostID = discoveryHostID {
+        // Lists that show stay, with any pick made in them, while the Host is
+        // asked again: after an ask behind them failed, whether or not it left
+        // its failure over them, and while one is still out, since the link
+        // it went out on may be the one that was replaced.
+        if agentRefreshFailed || isRefreshingAgents, let hostID = discoveryHostID {
             await refreshAgents(on: hostID)
+        } else if case .failed = agentDiscoveryState {
+            await discoverAgents()
         }
     }
 
@@ -1127,6 +1131,7 @@ package final class StartAgentStore {
             availableTemplates = asked ?? availableTemplates
             availableAgentKinds = kinds
             keepAgentChoice()
+            agentDiscoveryState = .loaded
         } catch is CancellationError {
         } catch {
             guard isCurrentDiscovery(run, on: hostID) else { return }

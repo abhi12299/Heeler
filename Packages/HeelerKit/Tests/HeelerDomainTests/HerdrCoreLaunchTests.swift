@@ -392,6 +392,31 @@ struct HerdrCoreLaunchTests {
         }
     }
 
+    @Test func aLookAnsweredLateNeverTakesBackTheVersionALaterLookFound() async throws {
+        let fixture = try await Fixture(host: host)
+        defer { fixture.finish() }
+        let store = fixture.store
+        let hostID = host.id
+        let earlierGate = ScriptedTransportCallGate()
+        await fixture.transport.setDiscovery(programs: ["claude"], gate: earlierGate)
+        let earlier = Task { try? await store.availableAgentKinds(on: hostID) }
+        await earlierGate.waitForEntry()
+        let laterGate = ScriptedTransportCallGate()
+        await fixture.transport.setDiscovery(programs: ["opencode"], openCodeVersion: "2.2.2", gate: laterGate)
+        let later = Task { try? await store.availableAgentKinds(on: hostID) }
+        await laterGate.waitForEntry()
+
+        await laterGate.open()
+        #expect(await later.value == [.opencode])
+        await earlierGate.open()
+        #expect(await earlier.value == [.claude])
+
+        #expect(store.detectedAgents(on: hostID)?.kinds == [.opencode])
+        let program = Self.program(of: try await fixture.launch(.opencode))
+        #expect(program.count == 3)
+        #expect(program.dropFirst().first == "-s")
+    }
+
     @Test func openCodeWithNoProbedVersionGetsNoID() async throws {
         let fixture = try await Fixture(host: host)
         defer { fixture.finish() }
