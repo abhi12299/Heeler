@@ -8,27 +8,23 @@ import Synchronization
 /// The app closes a Host's connection soon after it goes to the background,
 /// so each return opens a new one. A Transport that kept these answers to
 /// itself made every new connection ask the Host again before its first
-/// request. Nothing here is trusted on its own: a connection uses the home
-/// only for the herdr socket, which confirms it by answering and sends it back
-/// to the Host when it does not, and uses the plugin config dir only after the
-/// Host's plugin list names the same plugin.
+/// request. Neither is trusted on its own: a connection uses the home only to
+/// reach the herdr socket, which confirms it by answering and sends it back to
+/// the Host when it does not, and uses the plugin id only to ask for that
+/// plugin's config dir sooner, never in place of asking.
 package final class RememberedHostFacts: Sendable {
     private let state = Mutex<State>(State())
 
-    private struct PluginConfiguration {
-        let pluginID: String
-        let directory: String
-        /// The home known when the directory was read; herdr keeps it there.
-        let home: String?
-    }
-
     private struct State {
         var home: String?
-        var pluginConfiguration: PluginConfiguration?
+        var pluginID: String?
     }
 
     /// The POSIX home directory a connection last read from the Host.
     package var home: String? { state.withLock { $0.home } }
+
+    /// The Heeler plugin id the Host's plugin list last named.
+    package var pluginID: String? { state.withLock { $0.pluginID } }
 
     package func remember(home: String) {
         state.withLock { $0.home = home }
@@ -39,22 +35,8 @@ package final class RememberedHostFacts: Sendable {
         state.withLock { if $0.home == home { $0.home = nil } }
     }
 
-    package func remember(pluginID: String, configDirectory: String) {
-        state.withLock {
-            $0.pluginConfiguration = PluginConfiguration(
-                pluginID: pluginID, directory: configDirectory, home: $0.home)
-        }
-    }
-
-    /// The config dir read for `pluginID`, while the home it was read under
-    /// is still the one remembered.
-    package func pluginConfigDirectory(for pluginID: String) -> String? {
-        state.withLock {
-            guard let configuration = $0.pluginConfiguration,
-                configuration.pluginID == pluginID, configuration.home == $0.home
-            else { return nil }
-            return configuration.directory
-        }
+    package func remember(pluginID: String) {
+        state.withLock { $0.pluginID = pluginID }
     }
 
     package init(home: String? = nil) {
