@@ -256,6 +256,38 @@ struct EventsSessionSubscriptionsTests {
         await session.end()
     }
 
+    /// A set installed live is proven only for the connection it was
+    /// installed on. When that install finds the link degraded and dials a
+    /// replacement silently, the replacement may be a Host that refuses part
+    /// of the set (herdr below protocol 19 answers `invalid_request` to
+    /// `workspace.reordered`): it must fall back at once on the new
+    /// connection instead of announcing a reconnect.
+    @Test func aSetRefusedByASilentReplacementFallsBackWithoutReconnecting() async throws {
+        let first = ScriptedTransport()
+        let replacement = ScriptedTransport()
+        await replacement.setRefusedSubscriptions([.global(.workspaceReordered)])
+        let connector = SequencedTransportConnector([first, replacement])
+        let session = EventsSession(
+            subscriptions: initial,
+            connect: { try await connector.connect() },
+            reconnectPolicy: ReconnectPolicy(
+                initialDelay: .milliseconds(10), multiplier: 2, maxDelay: .milliseconds(50)),
+            keepalive: nil)
+        var updates = session.updates.makeAsyncIterator()
+        await session.resume()
+        #expect(await updates.next() == .status(.connecting))
+        #expect(await updates.next() == .status(.connected))
+
+        await first.setConnectionAlive(false)
+        await session.updateSubscriptions(seeded)
+
+        #expect(await updates.next() == .status(.connected), "the fallback must not surface a reconnect")
+        #expect(await replacement.capturedSubscriptions == [seeded, initial])
+        #expect(await connector.connectCount == 2)
+        #expect(await !replacement.isClosed)
+        await session.end()
+    }
+
     /// A seeded subscribe that fails without an answer goes through the
     /// ordinary reconnect, and the attempt after it no longer carries the seed.
     @Test func aSeedWhoseSubscribeFailsAtTheLinkIsNotSentAgain() async throws {
@@ -360,12 +392,19 @@ struct EventsSessionSubscriptionsTests {
             }
             return await replacement.snapshotFetchCount >= 1 && settled
         }
-        // A resubscribe would follow the snapshot at once; give it room to show.
-        try await Task.sleep(for: .milliseconds(300))
+        #expect(await replacement.snapshotFetchCount == 1)
+        // An explicit refresh returns only after its resync reconciled the
+        // subscription set, and it runs behind the connection's own resync.
+        // Had either asked for a resubscribe, the session would have ended
+        // the reader before `updateSubscriptions` returned.
+        await projection.refreshSidebarMetadata()
 
         #expect(await replacement.capturedSubscriptions == [full])
-        #expect(await replacement.snapshotFetchCount == 1)
-        #expect(await replacement.snapshotHadLiveSubscription == [true])
+        #expect(await replacement.snapshotFetchCount == 2)
+        #expect(await replacement.snapshotHadLiveSubscription == [true, true])
+        #expect(
+            await replacement.emit(.agentStatusChanged(paneID: "w1:p1", status: .blocked)),
+            "the connection's first reader should still be the live one")
         projection.end()
     }
 

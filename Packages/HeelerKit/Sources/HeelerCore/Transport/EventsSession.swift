@@ -915,6 +915,9 @@ package actor EventsSession {
             currentTransport = nil
             await transport.abandon()
         }
+        // Whatever installed the set, a new connection has not proven it:
+        // a silent replacement may reach a Host that refuses part of it.
+        subscriptionsAreSeed = true
         let transport = try await connect()
         guard activationIsCurrent(generation) else {
             try? await transport.close()
