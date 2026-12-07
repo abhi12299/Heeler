@@ -129,6 +129,7 @@ package final class RemoteDirectoryBrowser: Identifiable {
         requestedFallbackToHome = fallbackToHome
         errorMessage = nil
         isLoading = true
+        let trace = PerfTrace.beginInterval("directory-browser.load")
         loadTask = Task { [weak self] in
             guard let self else { return }
             do {
@@ -169,14 +170,20 @@ package final class RemoteDirectoryBrowser: Identifiable {
                 self.truncated = listing.truncated
                 self.errorMessage = nil
                 self.isLoading = false
+                PerfTrace.endInterval(trace, "outcome=listed")
             } catch is CancellationError {
+                PerfTrace.endInterval(trace, "outcome=cancelled")
                 guard !Task.isCancelled else { return }
                 self.isLoading = false
             } catch {
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled else {
+                    PerfTrace.endInterval(trace, "outcome=cancelled")
+                    return
+                }
                 // Keep the prior path, listing and filter until navigation succeeds.
                 self.errorMessage = Self.message(for: error)
                 self.isLoading = false
+                PerfTrace.endInterval(trace, "outcome=failed")
             }
         }
     }
