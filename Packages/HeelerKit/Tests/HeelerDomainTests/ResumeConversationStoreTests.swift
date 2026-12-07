@@ -220,6 +220,244 @@ import HeelerDomainTestSupport
         #expect(Self.claudeSessions(store) == [Self.first])
     }
 
+    // MARK: A Host replaced under a read
+
+    @Test func aScanAnsweredAfterItsHostWasEditedLeavesNothingBehind() async throws {
+        let rig = try await Rig()
+        defer { rig.end() }
+        let scan = rig.scan(rig.host)
+        await scan.setRows([.init(session: Self.first, title: "One")])
+        let store = rig.open()
+        await scan.hold()
+        let load = Task { await store.load() }
+        try await Self.waitUntil { await scan.isWaiting }
+
+        let edited = await rig.edit()
+        await scan.release()
+        await load.value
+
+        #expect(Self.claudeSessions(store) == nil)
+        #expect(rig.open(edited).listings.isEmpty)
+    }
+
+    @Test func aTitleReadAfterItsHostWasEditedIsNotKept() async throws {
+        let rig = try await Rig()
+        defer { rig.end() }
+        let scan = rig.scan(rig.host)
+        await scan.setRows([.init(session: Self.first, title: nil)])
+        await rig.files.write(Self.userLine("Fix the flaky test", session: Self.first), at: Self.transcript(Self.first))
+        let store = rig.open()
+        await store.load()
+        let listed = try #require(store.groups.first?.conversations.first)
+        await scan.hold(.read)
+        let read = Task { await store.readTitle(of: listed) }
+        try await Self.waitUntil { await scan.isWaiting(.read) }
+
+        let edited = await rig.edit()
+        await rig.open(edited).load()
+        await scan.release(.read)
+        await read.value
+
+        #expect(store.title(of: listed) != "Fix the flaky test")
+        let next = rig.open(edited)
+        let shown = try #require(next.groups.first?.conversations.first)
+        #expect(next.title(of: shown) != "Fix the flaky test")
+    }
+
+    @Test func aHomeReadAfterItsHostWasEditedIsNotKept() async throws {
+        let rig = try await Rig()
+        defer { rig.end() }
+        let scan = rig.scan(rig.host)
+        await scan.setRows([.init(session: Self.first, title: "One")])
+        let store = rig.open()
+        await scan.hold(.home)
+        let details = Task { await store.loadDetails() }
+        try await Self.waitUntil { await scan.isWaiting(.home) }
+
+        let edited = await rig.edit()
+        await scan.release(.home)
+        await details.value
+
+        #expect(store.displayPath("/home/dev/app") == "/home/dev/app")
+        await rig.open(edited).load()
+        #expect(rig.open(edited).displayPath("/home/dev/app") == "/home/dev/app")
+    }
+
+    @Test func anOpenSheetDropsItsRowsWhenItsHostIsEdited() async throws {
+        let rig = try await Rig()
+        defer { rig.end() }
+        let scan = rig.scan(rig.host)
+        await scan.setRows([.init(session: Self.first, title: "One")])
+        let store = rig.open()
+        await store.load()
+        await store.loadDetails()
+        #expect(store.displayPath("/home/dev/app") == "~/app")
+        let key = store.loadKey
+
+        let edited = await rig.edit()
+        store.updateHosts([edited, rig.otherHost])
+
+        #expect(store.loadKey != key)
+        await scan.hold()
+        let load = Task { await store.load() }
+        try await Self.waitUntil { await scan.isWaiting }
+        #expect(store.listings[.claude] == .loading)
+        #expect(store.displayPath("/home/dev/app") == "/home/dev/app")
+        await scan.release()
+        await load.value
+        #expect(Self.claudeSessions(store) == [Self.first])
+    }
+
+    // MARK: Two sheets on one Host
+
+    @Test func anOlderScanAnsweringLastDoesNotReplaceANewerList() async throws {
+        let rig = try await Rig()
+        defer { rig.end() }
+        let scan = rig.scan(rig.host)
+        await scan.hold()
+        await scan.setRows([.init(session: Self.first, title: "One")])
+        let older = rig.open()
+        let olderLoad = Task { await older.load() }
+        try await Self.waitUntil { await scan.waiting(.scan) == 1 }
+        await scan.setRows([.init(session: Self.second, title: "Two")])
+        let newer = rig.open()
+        let newerLoad = Task { await newer.load() }
+        try await Self.waitUntil { await scan.waiting(.scan) == 2 }
+
+        await scan.releaseNewest(.scan)
+        await newerLoad.value
+        await scan.release()
+        await olderLoad.value
+
+        #expect(Self.claudeSessions(older) == [Self.first])
+        #expect(Self.claudeSessions(newer) == [Self.second])
+        #expect(Self.claudeSessions(rig.open()) == [Self.second])
+    }
+
+    // MARK: Search, filter and resume over a list that changes
+
+    @Test func aFreshUntitledRowAsksForTheTitleSearchAgain() async throws {
+        let rig = try await Rig()
+        defer { rig.end() }
+        let scan = rig.scan(rig.host)
+        await scan.setRows([.init(session: Self.first, title: "One")])
+        let store = rig.open()
+        store.searchText = "flaky"
+        await store.load()
+        let key = store.untitledSearchKey
+
+        await scan.setRows([.init(session: Self.second, title: nil), .init(session: Self.first, title: "One")])
+        await rig.files.write(Self.userLine("Fix the flaky test", session: Self.second), at: Self.transcript(Self.second))
+        store.reload()
+        await store.load()
+
+        #expect(store.untitledSearchKey != key)
+        await store.readUntitledTitles()
+        #expect(store.groups.flatMap(\.conversations).map(\.conversation.sessionID) == [Self.second])
+    }
+
+    @Test func anotherHostAsksForTheTitleSearchAgain() async throws {
+        let rig = try await Rig()
+        defer { rig.end() }
+        await rig.scan(rig.host).setRows([.init(session: Self.first, title: nil)])
+        await rig.scan(rig.otherHost).setRows([.init(session: Self.first, title: nil)])
+        let store = rig.open()
+        store.searchText = "flaky"
+        await store.load()
+        let key = store.untitledSearchKey
+
+        store.selectedHostID = rig.otherHost.id
+        await store.load()
+
+        #expect(store.untitledSearchKey != key)
+    }
+
+    @Test func aTitleSearchStopsReadingWhenTheHostChanges() async throws {
+        let rig = try await Rig()
+        defer { rig.end() }
+        let sessions = (1...6).map { "0000000\($0)-0000-4000-8000-000000000000" }
+        let scan = rig.scan(rig.host)
+        await scan.setRows(sessions.map { .init(session: $0, title: nil) })
+        for session in sessions {
+            await rig.files.write(Self.userLine("Fix the flaky test", session: session), at: Self.transcript(session))
+        }
+        let store = rig.open()
+        await store.load()
+        store.searchText = "flaky"
+        await rig.files.clearRecords()
+        await scan.hold(.read)
+        let search = Task { await store.readUntitledTitles() }
+        try await Self.waitUntil { await scan.waiting(.read) == 4 }
+
+        store.selectedHostID = rig.otherHost.id
+        await scan.release(.read)
+        await search.value
+
+        let read = Set(await rig.files.reads.map(\.path))
+        #expect(read.count <= 4)
+        #expect(store.readTitles.isEmpty)
+    }
+
+    @Test func aFilterWhoseLastRowGoesIsCleared() async throws {
+        let rig = try await Rig()
+        defer { rig.end() }
+        let scan = rig.scan(rig.host)
+        await scan.setRows([.init(session: Self.first, title: "One")])
+        await rig.open().load()
+
+        await scan.setRows([])
+        await scan.hold()
+        let store = rig.open()
+        store.programFilter = .claude
+        let load = Task { await store.load() }
+        try await Self.waitUntil { await scan.isWaiting }
+        #expect(store.programFilter == .claude)
+        await scan.release()
+        await load.value
+
+        #expect(store.programFilter == nil)
+    }
+
+    @Test func aFilterKeepsToAProgramWhoseRescanFailed() async throws {
+        let rig = try await Rig()
+        defer { rig.end() }
+        let scan = rig.scan(rig.host)
+        await scan.setRows([.init(session: Self.first, title: "One")])
+        await rig.open().load()
+
+        await scan.setDown(true)
+        let store = rig.open()
+        store.programFilter = .claude
+        await store.load()
+
+        #expect(store.programFilter == .claude)
+        #expect(store.groups.flatMap(\.conversations).map(\.conversation.sessionID) == [Self.first])
+    }
+
+    @Test func resumingAConversationAnAgentHasOpenOpensThatAgent() async throws {
+        let rig = try await Rig()
+        defer { rig.end() }
+        await rig.scan(rig.host).setRows([.init(session: Self.first, title: "One")])
+        await rig.open().load()
+        let holder = ConsoleAgent(
+            hostID: rig.host.id, hostName: rig.host.displayName,
+            agent: Agent(
+                terminalID: "t1", kind: "claude", title: "One", status: .idle, workspaceID: "w1", tabID: "tab1",
+                paneID: "w1:p1", cwd: "/home/dev/app", revision: 1,
+                agentSession: AgentSessionInfo(agent: "claude", kind: .id, source: "herdr:claude", value: Self.first)),
+            workspaceLabel: "App", repositoryCheckout: nil)
+        rig.projection(rig.host)?.agentsByPane = [holder.agent.paneID: holder]
+
+        // The list shows before the sheet has asked who holds what.
+        let store = rig.open()
+        let listed = try #require(store.groups.first?.conversations.first)
+        #expect(store.holder(of: listed) == nil)
+        await store.resume(listed)
+
+        #expect(store.resumeState == .started(holder.id))
+        #expect(rig.projection(rig.host)?.launches == 0)
+    }
+
     // MARK: Rig
 
     @MainActor
@@ -229,14 +467,18 @@ import HeelerDomainTestSupport
         let otherHost = Host(address: "two.example", username: "dev")
         let files = VirtualHostFiles()
         private let scans: [Host.ID: ScriptedScan]
+        private let projections = Projections()
 
         init() async throws {
             let scans = [host.id: ScriptedScan(), otherHost.id: ScriptedScan()]
             self.scans = scans
             let files = files
+            let projections = projections
             console = ConsoleStore(
                 makeProjection: { host in
-                    ResumeProjection(host: host, scan: scans[host.id] ?? ScriptedScan(), files: files)
+                    let projection = ResumeProjection(host: host, scan: scans[host.id] ?? ScriptedScan(), files: files)
+                    projections.byHost[host.id] = projection
+                    return projection
                 })
             console.setHosts([host, otherHost])
             await console.resolveHostPlatform(host.id)
@@ -249,11 +491,25 @@ import HeelerDomainTestSupport
             scans[host.id] ?? ScriptedScan()
         }
 
+        func projection(_ host: Host) -> ResumeProjection? {
+            projections.byHost[host.id]
+        }
+
         /// What presenting the sheet does: a new store, on `host`.
-        func open() -> ResumeConversationStore {
+        func open(_ host: Host? = nil) -> ResumeConversationStore {
+            let host = host ?? self.host
             let store = ResumeConversationStore(hosts: [host, otherHost], console: console)
             store.selectedHostID = host.id
             return store
+        }
+
+        /// `host` under the same id at another address, as an edit saves it:
+        /// the Console ends its connection and starts one for the new entry.
+        func edit() async -> Host {
+            let edited = Host(id: host.id, address: "moved.example", username: "dev")
+            console.setHosts([edited, otherHost])
+            await console.resolveHostPlatform(edited.id)
+            return edited
         }
 
         func end() {
@@ -271,6 +527,10 @@ import HeelerDomainTestSupport
         return
             #"{"type":"user","uuid":"\#(uuid)","parentUuid":null,"timestamp":"2026-11-01T00:00:00.000Z","cwd":"/home/dev/app","sessionId":"\#(session)","message":{"role":"user","content":"\#(text)"}}"#
             + "\n"
+    }
+
+    private static func transcript(_ session: String) -> String {
+        "/home/dev/.claude/projects/-home-dev-app/\(session).jsonl"
     }
 
     private static func waitUntil(_ condition: () async -> Bool) async throws {
@@ -292,12 +552,20 @@ private actor ScriptedScan {
 
     struct Down: Error {}
 
+    enum Step: Hashable {
+        case scan, read, home
+    }
+
     private var rows: [Row] = []
     private var isDown = false
-    private var isHeld = false
-    private var waiters: [CheckedContinuation<Void, Never>] = []
+    private var held: Set<Step> = []
+    private var waiters: [Step: [CheckedContinuation<Void, Never>]] = [:]
 
-    var isWaiting: Bool { !waiters.isEmpty }
+    var isWaiting: Bool { waiting(.scan) > 0 }
+
+    func isWaiting(_ step: Step) -> Bool { waiting(step) > 0 }
+
+    func waiting(_ step: Step) -> Int { waiters[step]?.count ?? 0 }
 
     func setRows(_ rows: [Row]) {
         self.rows = rows
@@ -307,25 +575,36 @@ private actor ScriptedScan {
         self.isDown = isDown
     }
 
-    func hold() {
-        isHeld = true
+    /// Every such step from now on waits for `release`.
+    func hold(_ step: Step = .scan) {
+        held.insert(step)
     }
 
-    func release() {
-        isHeld = false
-        for waiter in waiters { waiter.resume() }
-        waiters = []
+    func release(_ step: Step = .scan) {
+        held.remove(step)
+        for waiter in waiters.removeValue(forKey: step) ?? [] { waiter.resume() }
     }
 
-    func home() throws -> String {
+    /// Lets the step that began last answer, leaving the earlier ones waiting.
+    func releaseNewest(_ step: Step) {
+        waiters[step]?.popLast()?.resume()
+    }
+
+    func pass(_ step: Step) async {
+        guard held.contains(step) else { return }
+        await withCheckedContinuation { waiters[step, default: []].append($0) }
+    }
+
+    func home() async throws -> String {
+        await pass(.home)
         if isDown { throw Down() }
         return "/home/dev"
     }
 
     func listing(for request: HostConversationScan.Request) async throws -> HostConversationScan.Listing {
-        if isHeld {
-            await withCheckedContinuation { waiters.append($0) }
-        }
+        // What the Host holds when the scan starts is what it answers with.
+        let rows = rows
+        await pass(.scan)
         if isDown { throw Down() }
         let now = UInt32(Date().timeIntervalSince1970)
         var lines = [HostConversationScan.beginMarker(request.nonce)]
@@ -350,10 +629,16 @@ private actor ScriptedScan {
     }
 }
 
+@MainActor
+private final class Projections {
+    var byHost: [Host.ID: ResumeProjection] = [:]
+}
+
 /// A connected POSIX Host that answers the scan and serves its files.
 @MainActor
 private final class ResumeProjection: ConsoleHostProjection {
     var host: Host
+    var launches = 0
     let scan: ScriptedScan
     let files: VirtualHostFiles
     var status: EventsSessionStatus? = .connected
@@ -394,11 +679,15 @@ private final class ResumeProjection: ConsoleHostProjection {
     func setShownAgents(_: Set<String>) {}
     func promptAgent(_: AgentPromptParams) async throws -> Agent { throw TransportError.cancelled }
     func availableAgentKinds() async throws -> [SupportedAgentKind] { throw TransportError.cancelled }
-    func startAgent(_: AgentLaunchRequest) async throws -> Agent { throw TransportError.cancelled }
+    func startAgent(_: AgentLaunchRequest) async throws -> Agent {
+        launches += 1
+        throw TransportError.cancelled
+    }
     func startAgentInNewWorktree(_: AgentLaunchRequest, worktree _: WorktreeSpec) async throws -> Agent {
         throw TransportError.cancelled
     }
     func startAgentInNewWorkspace(_: AgentLaunchRequest, workspace _: NewWorkspaceSpec) async throws -> Agent {
+        launches += 1
         throw TransportError.cancelled
     }
     func createShellTerminal(_: ShellTerminalCreationRequest) async throws -> ShellTerminalIdentity {
@@ -441,7 +730,11 @@ private final class ResumeProjection: ConsoleHostProjection {
         let scan = scan
         let served = files.hostFiles()
         var files = ChatHostFiles(
-            status: served.status, list: served.list, read: served.read,
+            status: served.status, list: served.list,
+            read: { range in
+                await scan.pass(.read)
+                return try await served.read(range)
+            },
             home: { try await scan.home() })
         files.scanConversations = { try await scan.listing(for: $0) }
         return files

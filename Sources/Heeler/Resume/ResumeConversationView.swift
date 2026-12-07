@@ -43,9 +43,9 @@ struct ResumeConversationView: View {
         }
         .interactiveDismissDisabled(store.isResuming)
         .task(id: store.loadKey) { await store.load() }
-        .task(id: store.selectedHostID) { await store.loadDetails() }
+        .task(id: store.detailsKey) { await store.loadDetails() }
         .task(id: store.platformKey) { await store.checkPlatform() }
-        .task(id: store.searchesUntitled) { await store.readUntitledTitles() }
+        .task(id: store.untitledSearchKey) { await store.readUntitledTitles() }
         .onChange(of: store.resumeState) {
             if case .started(let id) = store.resumeState {
                 dismiss()
