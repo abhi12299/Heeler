@@ -167,9 +167,14 @@ extension ConsoleStore {
         _ conversation: ResumableConversation, at placement: ResumePlacement, on hostID: Host.ID
     ) async throws -> Agent {
         let kind = conversation.program.agentKind
+        // The conversation is this entry's. An edit or removal of the Host
+        // while this waits must not start it on, or record it for, another.
+        let entry = try hostEntry(of: hostID)
         var environment: [String: String] = [:]
         if let accountDirectory = conversation.accountDirectory {
-            guard let variable = try await accountVariable(for: kind, on: hostID) else {
+            let variable = try await accountVariable(for: kind, on: hostID)
+            try requireEntry(entry, of: hostID)
+            guard let variable else {
                 throw ResumeFailure(message: LaunchPreset.Problem.noFolderVariable(kind).message)
             }
             environment[variable] = accountDirectory
@@ -190,6 +195,7 @@ extension ConsoleStore {
                 workspace: NewWorkspaceSpec(directory: directory),
                 on: hostID)
         }
+        try requireEntry(entry, of: hostID)
         seedResume(
             ConsoleAgent.ID(hostID: hostID, paneID: started.paneID), program: conversation.program,
             sessionID: conversation.sessionID)

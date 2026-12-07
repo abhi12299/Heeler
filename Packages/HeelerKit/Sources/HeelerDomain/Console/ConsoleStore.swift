@@ -1212,6 +1212,21 @@ package final class ConsoleStore {
         return projection
     }
 
+    /// The Host's entry: a new one takes its place when the Host is edited,
+    /// and none does when it is removed. Work that waits on the Host and then
+    /// acts on it by id holds the entry it began on and asks `stillHas`.
+    func hostEntry(of hostID: Host.ID) throws -> any ConsoleHostProjection {
+        try projection(for: hostID)
+    }
+
+    /// Throws as a Host that is not connected does once `entry` is no longer
+    /// the Host's: what was asked of it must not go to its replacement.
+    func requireEntry(_ entry: any ConsoleHostProjection, of hostID: Host.ID) throws {
+        guard projections[hostID] === entry else {
+            throw TransportError.sshUnreachable(detail: String(localized: "The Host is not connected."))
+        }
+    }
+
     /// Learns the Host's platform on its current connection, at most once
     /// per connection. A failure keeps the last answer and lets the next
     /// call ask again.

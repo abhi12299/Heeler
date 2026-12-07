@@ -581,6 +581,73 @@ import HeelerDomainTestSupport
         #expect(store.programFilter == nil)
     }
 
+    // MARK: A Host replaced inside the Console's resume
+
+    @Test func aHostReplacedDuringTheAccountReadLaunchesNothingOnItsReplacement() async throws {
+        let rig = try await Rig()
+        defer { rig.end() }
+        let scan = rig.scan(rig.host)
+        let conversation = ResumableConversation(
+            program: .claude, sessionID: Self.first, directory: "/home/dev/app", accountDirectory: "/home/dev/.claude-2")
+        await scan.hold(.accounts)
+        let console = rig.console
+        let hostID = rig.host.id
+        let resume = Task {
+            try await console.resume(conversation, at: .newWorkspace(directory: "/home/dev/app"), on: hostID)
+        }
+        try await Self.waitUntil { await scan.isWaiting(.accounts) }
+        let replaced = try #require(rig.projection(rig.host))
+
+        let edited = await rig.edit()
+        await scan.release(.accounts)
+        let result = await resume.result
+
+        #expect(throws: (any Error).self) { try result.get() }
+        #expect(replaced.launches == 0)
+        #expect(rig.projection(edited)?.launches == 0)
+        #expect(rig.console.resumeSeed(for: ConsoleAgent.ID(hostID: hostID, paneID: ResumeProjection.launchedPane)) == nil)
+    }
+
+    @Test func aLaunchAnsweredAfterItsHostWasReplacedSeedsNothing() async throws {
+        let rig = try await Rig()
+        defer { rig.end() }
+        let scan = rig.scan(rig.host)
+        let conversation = ResumableConversation(
+            program: .claude, sessionID: Self.first, directory: "/home/dev/app", accountDirectory: "/home/dev/.claude-2")
+        rig.projection(rig.host)?.launchSucceeds = true
+        await scan.hold(.launch)
+        let console = rig.console
+        let hostID = rig.host.id
+        let resume = Task {
+            try await console.resume(conversation, at: .newWorkspace(directory: "/home/dev/app"), on: hostID)
+        }
+        try await Self.waitUntil { await scan.isWaiting(.launch) }
+
+        _ = await rig.edit()
+        await scan.release(.launch)
+        let result = await resume.result
+
+        #expect(throws: (any Error).self) { try result.get() }
+        #expect(rig.console.resumeSeed(for: ConsoleAgent.ID(hostID: hostID, paneID: ResumeProjection.launchedPane)) == nil)
+    }
+
+    @Test func anAccountConversationResumesAndIsSeededOnTheHostItStartedOn() async throws {
+        let rig = try await Rig()
+        defer { rig.end() }
+        let conversation = ResumableConversation(
+            program: .claude, sessionID: Self.first, directory: "/home/dev/app", accountDirectory: "/home/dev/.claude-2")
+        rig.projection(rig.host)?.launchSucceeds = true
+
+        let started = try await rig.console.resume(
+            conversation, at: .newWorkspace(directory: "/home/dev/app"), on: rig.host.id)
+
+        #expect(started.paneID == ResumeProjection.launchedPane)
+        #expect(rig.projection(rig.host)?.launches == 1)
+        #expect(
+            rig.console.resumeSeed(for: ConsoleAgent.ID(hostID: rig.host.id, paneID: ResumeProjection.launchedPane))?.value
+                == Self.first)
+    }
+
     // MARK: Rig
 
     @MainActor
@@ -676,7 +743,7 @@ private actor ScriptedScan {
     struct Down: Error {}
 
     enum Step: Hashable {
-        case scan, read, home, status
+        case scan, read, home, status, accounts, launch
     }
 
     private var rows: [Row] = []
@@ -760,8 +827,12 @@ private final class Projections {
 /// A connected POSIX Host that answers the scan and serves its files.
 @MainActor
 private final class ResumeProjection: ConsoleHostProjection {
+    static let launchedPane = "w9:p9"
+
     var host: Host
     var launches = 0
+    var launchSucceeds = false
+    private let accounts = ScriptedTransport()
     let scan: ScriptedScan
     let files: VirtualHostFiles
     var status: EventsSessionStatus? = .connected
@@ -809,8 +880,14 @@ private final class ResumeProjection: ConsoleHostProjection {
     func startAgentInNewWorktree(_: AgentLaunchRequest, worktree _: WorktreeSpec) async throws -> Agent {
         throw TransportError.cancelled
     }
-    func startAgentInNewWorkspace(_: AgentLaunchRequest, workspace _: NewWorkspaceSpec) async throws -> Agent {
+    func startAgentInNewWorkspace(_ request: AgentLaunchRequest, workspace _: NewWorkspaceSpec) async throws -> Agent {
         launches += 1
+        await scan.pass(.launch)
+        if launchSucceeds {
+            return Agent(
+                terminalID: "t9", kind: request.kind, title: "", status: .unknown, workspaceID: "w9", tabID: "tab9",
+                paneID: Self.launchedPane, cwd: "/home/dev/app", revision: 0)
+        }
         throw TransportError.cancelled
     }
     func createShellTerminal(_: ShellTerminalCreationRequest) async throws -> ShellTerminalIdentity {
@@ -875,9 +952,11 @@ private final class ResumeProjection: ConsoleHostProjection {
     ) async throws -> Value {
         try await operation(ScriptedCoreServices(home: "/home/dev"))
     }
+    /// Where the Host's Account file is read from.
     func withNotificationTransport<Value: Sendable>(
-        _: @escaping @Sendable (any Transport) async throws -> Value
+        _ operation: @escaping @Sendable (any Transport) async throws -> Value
     ) async throws -> Value {
-        throw TransportError.cancelled
+        await scan.pass(.accounts)
+        return try await operation(accounts)
     }
 }
