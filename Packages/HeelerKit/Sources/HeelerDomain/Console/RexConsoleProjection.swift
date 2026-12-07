@@ -97,6 +97,8 @@ package final class RexConsoleProjection: ConsoleHostProjection {
     private let memory: HerdrCoreHostMemory
     private let gitGate: GitExecGate
     private var openCodeVersion: String?
+    /// Counts the times `openCodeVersion` was dropped: see the protocol.
+    package private(set) var agentDetectionRevision: UInt64 = 0
     package private(set) var apiRevision: Int?
     package private(set) var acceptsAgentCommand = false
     private var cachedCommandSchema: (instanceID: String, acceptsAgentCommand: Bool)?
@@ -318,7 +320,7 @@ package final class RexConsoleProjection: ConsoleHostProjection {
                 commandSchemaTask = nil
                 apiRevision = nil
                 acceptsAgentCommand = false
-                openCodeVersion = nil
+                forgetAgentDetection()
                 server = nil
                 invalidateInventory()
             }
@@ -355,7 +357,7 @@ package final class RexConsoleProjection: ConsoleHostProjection {
             apiRevision = session.currentAPIRevision
             commandSchemaTask?.cancel()
             commandSchemaTask = nil
-            openCodeVersion = nil
+            forgetAgentDetection()
             if let cached = cachedCommandSchema, cached.instanceID == server.instanceID {
                 acceptsAgentCommand = cached.acceptsAgentCommand
             } else {
@@ -403,7 +405,7 @@ package final class RexConsoleProjection: ConsoleHostProjection {
     private func checkCommandSchema(on expected: RexServerStatus, deferInitialRead: Bool = false) {
         commandSchemaTask?.cancel()
         acceptsAgentCommand = false
-        openCodeVersion = nil
+        forgetAgentDetection()
         commandSchemaTask = Task { [weak self, session] in
             if deferInitialRead {
                 do {
@@ -1230,6 +1232,13 @@ package final class RexConsoleProjection: ConsoleHostProjection {
         let value = try await operation(projects)
         guard self.server == server else { throw TransportError.rexServerGone }
         return value
+    }
+
+    /// The version goes with the server it was read on, and a launch names an
+    /// OpenCode session only when it knows it.
+    private func forgetAgentDetection() {
+        openCodeVersion = nil
+        agentDetectionRevision &+= 1
     }
 
     package func availableAgentKinds() async throws -> [SupportedAgentKind] {

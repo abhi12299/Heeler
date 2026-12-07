@@ -159,15 +159,23 @@ package final class ConsoleStore {
     /// so stale generations cannot accumulate.
     @ObservationIgnored private var skillsCache: [SkillsCacheKey: [AgentSkill]] = [:]
     /// What each Host last reported of its Agent kinds and Templates, so New
-    /// Agent opens on it while it asks again. Held with the connection it was
-    /// asked on: a replaced connection, an edited Host and a memory warning
-    /// all start over.
+    /// Agent opens on it while it asks again. It outlives the connection it
+    /// was asked on, since a return from the background replaces that one and
+    /// each open asks again anyway. An edited or removed Host and a memory
+    /// warning start over, and so does a Host that dropped what detection told
+    /// it (`agentDetectionRevision`).
     @ObservationIgnored private var agentDetections: [Host.ID: AgentDetection] = [:]
     private struct AgentDetection {
-        let generation: UInt64
+        let projection: ObjectIdentifier
         /// Nil until the Host has answered for its kinds.
         var kinds: [SupportedAgentKind]?
+        /// The projection's `agentDetectionRevision` when the kinds landed.
+        var revision: UInt64 = 0
         var templates: [AgentTemplate] = []
+        /// The connection each answer was asked on, so that one asked on an
+        /// older connection never replaces a newer one.
+        var kindsGeneration: UInt64 = 0
+        var templatesGeneration: UInt64 = 0
     }
     private struct AccountDirectoriesCacheKey: Hashable {
         let hostID: Host.ID
@@ -1253,7 +1261,12 @@ package final class ConsoleStore {
         let projection = try projection(for: hostID)
         let generation = projection.transportGeneration
         let kinds = try await projection.availableAgentKinds()
-        rememberDetection(on: projection, askedOn: generation) { $0.kinds = kinds }
+        rememberDetection(on: projection) { detection in
+            guard generation >= detection.kindsGeneration else { return }
+            detection.kinds = kinds
+            detection.kindsGeneration = generation
+            detection.revision = projection.agentDetectionRevision
+        }
         return kinds
     }
 
@@ -1261,31 +1274,37 @@ package final class ConsoleStore {
         let projection = try projection(for: hostID)
         let generation = projection.transportGeneration
         let templates = try await projection.availableTemplates()
-        rememberDetection(on: projection, askedOn: generation) { $0.templates = templates }
+        rememberDetection(on: projection) { detection in
+            guard generation >= detection.templatesGeneration else { return }
+            detection.templates = templates
+            detection.templatesGeneration = generation
+        }
         return templates
     }
 
-    /// What `hostID`'s connection reported the last time it answered for its
-    /// Agent kinds; nil when this connection has not answered yet.
+    /// What `hostID` reported the last time it answered for its Agent kinds,
+    /// on this connection or one before it; nil when it has not answered, or
+    /// has since dropped what a launch from that list needs.
     package func detectedAgents(on hostID: Host.ID) -> StartAgentStore.DetectedAgents? {
-        guard let detection = agentDetections[hostID],
-            detection.generation == projections[hostID]?.transportGeneration,
+        guard let projection = projections[hostID], let detection = agentDetections[hostID],
+            detection.projection == ObjectIdentifier(projection),
+            detection.revision == projection.agentDetectionRevision,
             let kinds = detection.kinds
         else { return nil }
         return StartAgentStore.DetectedAgents(kinds: kinds, templates: detection.templates)
     }
 
-    /// Keeps an answer only when the Host and the connection that gave it are
-    /// still the ones in use.
+    /// Keeps an answer only while the Host that gave it is still listed as it
+    /// was then.
     private func rememberDetection(
-        on projection: any ConsoleHostProjection, askedOn generation: UInt64,
-        _ update: (inout AgentDetection) -> Void
+        on projection: any ConsoleHostProjection, _ update: (inout AgentDetection) -> Void
     ) {
         let hostID = projection.host.id
-        guard projections[hostID] === projection, projection.transportGeneration == generation else { return }
+        guard projections[hostID] === projection else { return }
+        let identity = ObjectIdentifier(projection)
         var detection =
-            agentDetections[hostID].flatMap { $0.generation == generation ? $0 : nil }
-            ?? AgentDetection(generation: generation)
+            agentDetections[hostID].flatMap { $0.projection == identity ? $0 : nil }
+            ?? AgentDetection(projection: identity)
         update(&detection)
         agentDetections[hostID] = detection
     }

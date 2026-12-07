@@ -498,15 +498,13 @@ struct ConsoleAgentDetectionCacheTests {
         #expect(store.detectedAgents(on: host.id) == nil)
     }
 
-    @Test func aReplacedConnectionIsForgotten() async throws {
+    @Test func aReplacedConnectionKeepsTheLastAnswer() async throws {
         let host = Host.fixture()
         let first = ScriptedTransport()
-        await first.setAvailableAgentKinds([.claude])
-        let second = ScriptedTransport()
-        let store = try await connected([host: [first, second]])
+        await first.setAvailableAgentKinds([.claude, .codex])
+        let store = try await connected([host: [first, ScriptedTransport()]])
         defer { store.setHosts([]) }
         _ = try await store.availableAgentKinds(on: host.id)
-        #expect(store.detectedAgents(on: host.id) != nil)
         #expect(store.hostConnectionGenerations[host.id] == 0)
 
         try await first.close()
@@ -514,7 +512,76 @@ struct ConsoleAgentDetectionCacheTests {
             store.hostConnectionGenerations[host.id] == 1 && store.hostStatuses[host.id] == .connected
         }
 
-        #expect(store.detectedAgents(on: host.id) == nil)
+        #expect(store.detectedAgents(on: host.id) == StartAgentStore.DetectedAgents(kinds: [.claude, .codex]))
+    }
+
+    @Test func aFormOpenedAfterTheConnectionWasReplacedShowsTheLastAnswerAtOnce() async throws {
+        let host = Host.fixture()
+        let first = ScriptedTransport()
+        await first.setAvailableAgentKinds([.claude, .codex])
+        let second = ScriptedTransport()
+        let gate = ScriptedTransportCallGate()
+        await second.setAvailableAgentKinds([.codex, .gemini], gate: gate)
+        let store = try await connected([host: [first, second]])
+        defer { store.setHosts([]) }
+        let recents = RecentLaunchStore(
+            defaults: UserDefaults(suiteName: "detection-\(UUID())") ?? .standard)
+        func form() -> StartAgentStore {
+            StartAgentStore(
+                hosts: [host],
+                workspaces: { store.workspaces(for: $0) },
+                existingAgentNames: { store.takenAgentNames(on: $0) },
+                discoverAgentKinds: { try await store.availableAgentKinds(on: $0) },
+                discoverTemplates: { try await store.availableTemplates(on: $0) },
+                knownAgents: { store.detectedAgents(on: $0) },
+                remoteHome: { try await store.remoteHomeDirectory(on: $0) },
+                start: { _, _, _ in throw TransportError.cancelled },
+                awaitAgentVisible: { _ in },
+                recents: recents)
+        }
+        await form().discoverAgents()
+
+        try await first.close()
+        try await until("the replacement connects") {
+            store.hostConnectionGenerations[host.id] == 1 && store.hostStatuses[host.id] == .connected
+        }
+        let reopened = form()
+        let asking = Task { await reopened.discoverAgents() }
+        await gate.waitForEntry()
+
+        #expect(reopened.agentDiscoveryState == .loaded)
+        #expect(reopened.availableAgentKinds == [.claude, .codex])
+        #expect(reopened.selectedAgentKind == .claude)
+        #expect(reopened.isRefreshingAgents)
+
+        await gate.open()
+        await asking.value
+        #expect(reopened.availableAgentKinds == [.codex, .gemini])
+        #expect(reopened.selectedAgentKind == .codex)
+    }
+
+    @Test func anAnswerAskedOnAnOlderConnectionNeverReplacesANewerOne() async throws {
+        let host = Host.fixture()
+        let first = ScriptedTransport()
+        let gate = ScriptedTransportCallGate()
+        await first.setAvailableAgentKinds([.claude], gate: gate)
+        let second = ScriptedTransport()
+        await second.setAvailableAgentKinds([.codex])
+        let store = try await connected([host: [first, second]])
+        defer { store.setHosts([]) }
+
+        let older = Task { try? await store.availableAgentKinds(on: host.id) }
+        await gate.waitForEntry()
+        try await first.close()
+        try await until("the replacement connects") {
+            store.hostConnectionGenerations[host.id] == 1 && store.hostStatuses[host.id] == .connected
+        }
+        #expect(try await store.availableAgentKinds(on: host.id) == [.codex])
+
+        await gate.open()
+        #expect(await older.value == [.claude])
+
+        #expect(store.detectedAgents(on: host.id) == StartAgentStore.DetectedAgents(kinds: [.codex]))
     }
 
     @Test func aMemoryWarningForgetsEveryHost() async throws {
@@ -529,5 +596,27 @@ struct ConsoleAgentDetectionCacheTests {
         store.handleMemoryWarning()
 
         #expect(store.detectedAgents(on: host.id) == nil)
+    }
+}
+
+/// A Rex Host drops what detection told it with its server, so a list from
+/// before that is none to launch from.
+@MainActor
+@Suite("A Rex Host's Agent detection goes with its server", .timeLimit(.minutes(1)))
+struct RexAgentDetectionCacheTests {
+    @Test func anotherServerDropsWhatDetectionTold() async throws {
+        let world = FakeRexWorld(sessions: [RexChatRig.studio()])
+        let rig = try await RexChatRig.start(FakeRexChatBlock(lines: []), world: world, servers: 2)
+        defer { rig.end() }
+        let revision = rig.projection.agentDetectionRevision
+        let first = rig.projection.inventoryCore
+
+        world.restart(as: "instance-b")
+        await rig.server.close(.goingAway)
+        try await rig.waitUntil("the next instance") {
+            rig.projection.inventoryCore != first && !rig.projection.isAwaitingSnapshot
+        }
+
+        #expect(rig.projection.agentDetectionRevision != revision)
     }
 }

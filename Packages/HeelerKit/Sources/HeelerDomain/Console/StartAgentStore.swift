@@ -632,8 +632,8 @@ package final class StartAgentStore {
     private let existingAgentNames: (Host.ID) -> Set<String>
     private let discoverAgentKinds: (Host.ID) async throws -> [SupportedAgentKind]
     private let discoverTemplates: (Host.ID) async throws -> [AgentTemplate]
-    /// What a Host's connection reported the last time it was asked, if it
-    /// was: the form opens on it while it asks again.
+    /// What a Host reported the last time it was asked, if it was and a launch
+    /// from that list is still sound: the form opens on it while it asks again.
     private let knownAgents: (Host.ID) -> DetectedAgents?
     /// Resolves the Host's home directory for a name-only New Workspace
     /// launch; fetched at submit so an unreachable Host never blocks editing.
