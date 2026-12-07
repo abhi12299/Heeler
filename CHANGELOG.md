@@ -58,6 +58,7 @@ Entries reference the pull request that made the change.
 
 ### Fixed
 
+- Keep a Herdr TUI Host's Blocked and Done banners coming while Heeler reads the Host's notification settings again. Heeler reads them again when **Settings › Notifications** opens and when the connection changes, and over a remote link a read takes seconds; a banner due in it was dropped. A Herdr TUI Host now keeps the settings it last confirmed until the read settles, as Herdr Core, Tmux and Rex Hosts already did. A first read, and a read that finds this device no longer registered, still show no banner.
 - Discover Agents installed in `~/.local/bin` or Homebrew paths across **Herdr Core**, **Tmux**, and **Rex** Hosts by running discovery and launches in a login-interactive shell (`-lic`).
 - Detect Linux **Rex** installations before their first server start via systemd units, standard binary locations, and `PATH`, and guide recovery toward starting a personal Rex server (`rex server install` or `rex server start`).
 - Keep cold-starting **Tmux** and **Herdr Core** and discovering Agents over SSH working on Hosts whose `.bashrc` auto-execs `tmux` by falling back to a non-interactive login shell (`-lc`) and `/bin/sh` with stdin closed.
