@@ -89,6 +89,7 @@ package final class ResumeConversationStore {
 
     package struct UntitledSearchKey: Hashable {
         package let hostID: Host.ID?
+        package let hostEpoch: UInt64
         package let untitled: [ResumableConversation.ID]
     }
 
@@ -99,20 +100,15 @@ package final class ResumeConversationStore {
     package var selectedHostID: Host.ID? {
         didSet {
             guard selectedHostID != oldValue else { return }
-            listings = [:]
-            holders = [:]
-            accountNames = [:]
-            readTitles = [:]
-            home = nil
-            programFilter = nil
-            resumeState = .idle
-            refreshFailures = [:]
-            shownEpoch = hostEpoch
-            showLastList()
+            showHost()
         }
     }
 
     package var searchText = ""
+    /// The conversations whose preview is open: the sheet's navigation path.
+    /// Resume starts only from one of them, so a row of a Host the sheet has
+    /// left, or of an entry the Console replaced, can start nothing.
+    package var opened: [ListedConversation] = []
     package var programFilter: ResumableProgram?
     package private(set) var listings: [ResumableProgram: Listing] = [:]
     package private(set) var holders: [ResumableConversation.ID: ConsoleAgent] = [:]
@@ -134,29 +130,39 @@ package final class ResumeConversationStore {
         let choices = LaunchHostChoice.grouped(hosts)
         selectedHostID =
             recents.preferredHostID(in: hosts) ?? (choices.count == 1 ? choices.first?.servers.first?.id : nil)
+        showHost()
+    }
+
+    /// Starts over on the selected Host: nothing read or opened for another
+    /// Host, or for an entry of this one the Console has replaced, stays.
+    private func showHost() {
+        listings = [:]
+        holders = [:]
+        accountNames = [:]
+        readTitles = [:]
+        home = nil
+        programFilter = nil
+        resumeState = .idle
+        refreshFailures = [:]
+        opened = []
         shownEpoch = hostEpoch
         showLastList()
     }
 
     private var hostEpoch: UInt64 { selectedHostID.map { console.resumeLists.epoch(on: $0) } ?? 0 }
 
-    /// Whether a read begun for `hostID` at `epoch` may still show or keep
-    /// what it found: not once the sheet left the Host, or the Console
-    /// replaced the Host's entry under the same id.
+    /// Whether work begun for `hostID` at `epoch` may still show, keep or
+    /// start anything: not once the sheet left the Host, or the Console
+    /// replaced the Host's entry under the same id. A replaced entry is
+    /// handled as another Host is, here if nothing has yet.
     private func isCurrent(_ hostID: Host.ID, _ epoch: UInt64) -> Bool {
-        !Task.isCancelled && selectedHostID == hostID && console.resumeLists.epoch(on: hostID) == epoch
+        dropReplacedHost()
+        return !Task.isCancelled && selectedHostID == hostID && shownEpoch == epoch
     }
 
-    /// Drops what the sheet shows of a Host entry the Console has replaced.
     private func dropReplacedHost() {
         guard shownEpoch != hostEpoch else { return }
-        shownEpoch = hostEpoch
-        listings = [:]
-        holders = [:]
-        accountNames = [:]
-        readTitles = [:]
-        home = nil
-        refreshFailures = [:]
+        showHost()
     }
 
     /// Shows what this Host listed the last time the sheet was open, before
@@ -414,18 +420,21 @@ package final class ResumeConversationStore {
     }
 
     package func readTitle(of listed: ListedConversation) async {
-        guard let hostID = selectedHostID else { return }
-        await readTitle(of: listed, on: hostID)
+        dropReplacedHost()
+        // A row the list no longer holds may be another Host's.
+        guard let hostID = selectedHostID, case .listed(let rows) = listings[listed.conversation.program],
+            rows.contains(where: { $0.id == listed.id })
+        else { return }
+        await readTitle(of: listed, on: hostID, epoch: shownEpoch)
     }
 
-    /// `hostID` is the Host `listed` was listed on: a read that starts after
-    /// the sheet moved to another Host would ask that Host for this row.
-    private func readTitle(of listed: ListedConversation, on hostID: Host.ID) async {
-        guard selectedHostID == hostID, listed.conversation.title?.isEmpty != false, readTitles[listed.id] == nil,
+    /// `hostID` and `epoch` are the Host entry `listed` was listed on: a read
+    /// that starts after the sheet moved on would ask another Host for this row.
+    private func readTitle(of listed: ListedConversation, on hostID: Host.ID, epoch: UInt64) async {
+        guard isCurrent(hostID, epoch), listed.conversation.title?.isEmpty != false, readTitles[listed.id] == nil,
             listed.conversation.program != .amp, let host = hosts.first(where: { $0.id == hostID }),
             let adapter = console.chatTranscriptAdapter(for: listed.conversation.program.chatProgram)
         else { return }
-        let epoch = console.resumeLists.epoch(on: hostID)
         let reference = ConversationReference(
             program: listed.conversation.program.chatProgram, sessionID: listed.conversation.sessionID)
         let title = await ChatSwitchList.readTitle(
@@ -457,25 +466,26 @@ package final class ResumeConversationStore {
     /// a list already showing, and another Host's, are read too.
     package var untitledSearchKey: UntitledSearchKey? {
         guard searchesUntitled else { return nil }
-        return UntitledSearchKey(hostID: selectedHostID, untitled: untitledConversations.map(\.id))
+        return UntitledSearchKey(
+            hostID: selectedHostID, hostEpoch: hostEpoch, untitled: untitledConversations.map(\.id))
     }
 
     package func readUntitledTitles() async {
+        dropReplacedHost()
         guard searchesUntitled, let hostID = selectedHostID else {
             isReadingTitles = false
             return
         }
+        let epoch = shownEpoch
         var pending = untitledConversations.filter { readTitles[$0.id] == nil }[...]
         isReadingTitles = !pending.isEmpty
         await withTaskGroup(of: Void.self) { group in
             for _ in 0..<Self.concurrentTitleReads {
                 guard let listed = pending.popFirst() else { break }
-                group.addTask { await self.readTitle(of: listed, on: hostID) }
+                group.addTask { await self.readTitle(of: listed, on: hostID, epoch: epoch) }
             }
-            while await group.next() != nil, !Task.isCancelled, selectedHostID == hostID,
-                let listed = pending.popFirst()
-            {
-                group.addTask { await self.readTitle(of: listed, on: hostID) }
+            while await group.next() != nil, isCurrent(hostID, epoch), let listed = pending.popFirst() {
+                group.addTask { await self.readTitle(of: listed, on: hostID, epoch: epoch) }
             }
         }
         if !Task.isCancelled { isReadingTitles = false }
@@ -575,14 +585,20 @@ package final class ResumeConversationStore {
     package func resume(
         _ listed: ListedConversation, inWorkspace workspaceID: String? = nil, recreatingDirectory: Bool = false
     ) async {
-        guard let hostID = selectedHostID, !isResuming else { return }
+        dropReplacedHost()
+        guard let hostID = selectedHostID, !isResuming, opened.contains(listed) else { return }
+        let epoch = shownEpoch
         let kind = listed.conversation.program.agentKind
         resumeState = .resuming(listed.id)
+        // Asked after every wait, before anything is started or made on the
+        // Host and before anything is shown: leaving the Host, or the Console
+        // replacing its entry, puts the state back and this resume stops.
+        let isLive = { [self] in resumeState == .resuming(listed.id) && isCurrent(hostID, epoch) }
         // The list can show before the sheet knows which Agents hold its
         // conversations, and an Agent can open one after. Asking again here
         // opens that Agent instead of starting a second on the conversation.
         let open = await console.conversationHolders(on: hostID)
-        guard resumeState == .resuming(listed.id), selectedHostID == hostID else { return }
+        guard isLive() else { return }
         if let holder = open[listed.id] {
             holders = open
             resumeState = .started(holder.id)
@@ -598,19 +614,26 @@ package final class ResumeConversationStore {
                 if let directory = resolved.directory {
                     if recreatingDirectory {
                         try await console.makeRemoteDirectory(at: directory, on: hostID)
-                    } else if await directoryIsMissing(directory, on: hostID) {
-                        guard resumeState == .resuming(listed.id), selectedHostID == hostID else { return }
-                        resumeState = .confirmingDirectory(listed.id, directory)
-                        return
+                        guard isLive() else { return }
+                    } else {
+                        let isMissing = await directoryIsMissing(directory, on: hostID)
+                        guard isLive() else { return }
+                        if isMissing {
+                            resumeState = .confirmingDirectory(listed.id, directory)
+                            return
+                        }
                     }
                 }
                 placement = resolved
             } else if let workspaceID, let workspace = console.workspaces(for: hostID).first(where: { $0.id == workspaceID }) {
                 placement = .workspace(id: workspaceID, directory: workspace.launchDirectory ?? workspace.checkoutPath)
             } else {
-                placement = .newWorkspace(directory: try await console.remoteHomeDirectory(on: hostID))
+                let home = try await console.remoteHomeDirectory(on: hostID)
+                guard isLive() else { return }
+                placement = .newWorkspace(directory: home)
             }
             let agent = try await console.resume(listed.conversation, at: placement, on: hostID)
+            guard isLive() else { return }
             recents.rememberHost(hostID)
             if case .workspace(let id, _) = placement {
                 recents.rememberWorkspace(id, for: hostID)
@@ -619,6 +642,7 @@ package final class ResumeConversationStore {
             }
             let startedID = ConsoleAgent.ID(hostID: hostID, paneID: agent.paneID)
             await console.waitForAgent(startedID)
+            guard isLive() else { return }
             if let exit = console.programExit(of: startedID) {
                 resumeState = .failed(
                     listed.id, StartAgentStore.launchFailureMessage(for: ProgramEndedAtLaunch(exit: exit), starting: kind))
@@ -626,6 +650,7 @@ package final class ResumeConversationStore {
                 resumeState = .started(startedID)
             }
         } catch {
+            guard isLive() else { return }
             resumeState = .failed(listed.id, StartAgentStore.launchFailureMessage(for: error, starting: kind))
         }
     }

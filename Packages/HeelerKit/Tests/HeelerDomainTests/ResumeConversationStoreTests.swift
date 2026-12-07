@@ -452,10 +452,133 @@ import HeelerDomainTestSupport
         let store = rig.open()
         let listed = try #require(store.groups.first?.conversations.first)
         #expect(store.holder(of: listed) == nil)
+        store.opened = [listed]
         await store.resume(listed)
 
         #expect(store.resumeState == .started(holder.id))
         #expect(rig.projection(rig.host)?.launches == 0)
+    }
+
+    // MARK: A Host replaced under an open sheet
+
+    @Test func resumeFromAPreviewOfAReplacedHostStartsNothing() async throws {
+        let rig = try await Rig()
+        defer { rig.end() }
+        await rig.scan(rig.host).setRows([.init(session: Self.first, title: "One")])
+        await rig.files.makeDirectory("/home/dev/app")
+        let store = rig.open()
+        await store.load()
+        let listed = try #require(store.groups.first?.conversations.first)
+        store.opened = [listed]
+
+        let edited = await rig.edit()
+        store.updateHosts([edited, rig.otherHost])
+        await store.resume(listed)
+
+        #expect(rig.projection(edited)?.launches == 0)
+        #expect(store.resumeState == .idle)
+        #expect(store.opened.isEmpty)
+    }
+
+    @Test func resumeFromAPreviewLeftOpenAfterTheSheetLoadedAgainStartsNothing() async throws {
+        let rig = try await Rig()
+        defer { rig.end() }
+        await rig.scan(rig.host).setRows([.init(session: Self.first, title: "One")])
+        await rig.files.makeDirectory("/home/dev/app")
+        let store = rig.open()
+        await store.load()
+        let listed = try #require(store.groups.first?.conversations.first)
+        store.opened = [listed]
+
+        let edited = await rig.edit()
+        store.updateHosts([edited, rig.otherHost])
+        await store.load()
+        #expect(store.opened.isEmpty)
+        await store.resume(listed)
+
+        #expect(rig.projection(edited)?.launches == 0)
+        #expect(store.resumeState == .idle)
+    }
+
+    @Test func aHostReplacedWhileResumeChecksTheDirectoryStartsNothing() async throws {
+        let rig = try await Rig()
+        defer { rig.end() }
+        let scan = rig.scan(rig.host)
+        await scan.setRows([.init(session: Self.first, title: "One")])
+        await rig.files.makeDirectory("/home/dev/app")
+        let store = rig.open()
+        await store.load()
+        let listed = try #require(store.groups.first?.conversations.first)
+        store.opened = [listed]
+        await scan.hold(.status)
+        let resume = Task { await store.resume(listed) }
+        try await Self.waitUntil { await scan.isWaiting(.status) }
+
+        let edited = await rig.edit()
+        await scan.release(.status)
+        await resume.value
+
+        #expect(rig.projection(edited)?.launches == 0)
+        #expect(store.resumeState == .idle)
+        #expect(store.opened.isEmpty)
+    }
+
+    @Test func resumeOnTheHostItsRowCameFromStillStarts() async throws {
+        let rig = try await Rig()
+        defer { rig.end() }
+        await rig.scan(rig.host).setRows([.init(session: Self.first, title: "One")])
+        await rig.files.makeDirectory("/home/dev/app")
+        let store = rig.open()
+        await store.load()
+        let listed = try #require(store.groups.first?.conversations.first)
+        store.opened = [listed]
+
+        await store.resume(listed)
+
+        #expect(rig.projection(rig.host)?.launches == 1)
+    }
+
+    @Test func aTitleSearchStopsReadingWhenItsHostIsReplaced() async throws {
+        let rig = try await Rig()
+        defer { rig.end() }
+        let sessions = (1...6).map { "0000000\($0)-0000-4000-8000-000000000000" }
+        let scan = rig.scan(rig.host)
+        await scan.setRows(sessions.map { .init(session: $0, title: nil) })
+        for session in sessions {
+            await rig.files.write(Self.userLine("Fix the flaky test", session: session), at: Self.transcript(session))
+        }
+        let store = rig.open()
+        await store.load()
+        store.searchText = "flaky"
+        let key = store.untitledSearchKey
+        await rig.files.clearRecords()
+        await scan.hold(.read)
+        let search = Task { await store.readUntitledTitles() }
+        try await Self.waitUntil { await scan.waiting(.read) == 4 }
+
+        let edited = await rig.edit()
+        store.updateHosts([edited, rig.otherHost])
+        #expect(store.untitledSearchKey != key)
+        await scan.release(.read)
+        await search.value
+
+        #expect(Set(await rig.files.reads.map(\.path)).count <= 4)
+        #expect(store.readTitles.isEmpty)
+    }
+
+    @Test func aReplacedHostClearsTheFilterAsAnotherHostDoes() async throws {
+        let rig = try await Rig()
+        defer { rig.end() }
+        await rig.scan(rig.host).setRows([.init(session: Self.first, title: "One")])
+        let store = rig.open()
+        await store.load()
+        store.programFilter = .claude
+
+        let edited = await rig.edit()
+        store.updateHosts([edited, rig.otherHost])
+        await store.load()
+
+        #expect(store.programFilter == nil)
     }
 
     // MARK: Rig
@@ -553,7 +676,7 @@ private actor ScriptedScan {
     struct Down: Error {}
 
     enum Step: Hashable {
-        case scan, read, home
+        case scan, read, home, status
     }
 
     private var rows: [Row] = []
@@ -730,7 +853,11 @@ private final class ResumeProjection: ConsoleHostProjection {
         let scan = scan
         let served = files.hostFiles()
         var files = ChatHostFiles(
-            status: served.status, list: served.list,
+            status: { path in
+                await scan.pass(.status)
+                return try await served.status(path)
+            },
+            list: served.list,
             read: { range in
                 await scan.pass(.read)
                 return try await served.read(range)

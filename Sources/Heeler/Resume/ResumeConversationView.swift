@@ -16,7 +16,7 @@ struct ResumeConversationView: View {
 
     var body: some View {
         @Bindable var store = self.store
-        NavigationStack {
+        NavigationStack(path: $store.opened) {
             List {
                 conversations
             }
