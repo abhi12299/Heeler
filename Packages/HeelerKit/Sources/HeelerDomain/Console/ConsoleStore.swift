@@ -158,6 +158,17 @@ package final class ConsoleStore {
     /// so a reconnect naturally invalidates, and evicted per Host on insert
     /// so stale generations cannot accumulate.
     @ObservationIgnored private var skillsCache: [SkillsCacheKey: [AgentSkill]] = [:]
+    /// What each Host last reported of its Agent kinds and Templates, so New
+    /// Agent opens on it while it asks again. Held with the connection it was
+    /// asked on: a replaced connection, an edited Host and a memory warning
+    /// all start over.
+    @ObservationIgnored private var agentDetections: [Host.ID: AgentDetection] = [:]
+    private struct AgentDetection {
+        let generation: UInt64
+        /// Nil until the Host has answered for its kinds.
+        var kinds: [SupportedAgentKind]?
+        var templates: [AgentTemplate] = []
+    }
     private struct AccountDirectoriesCacheKey: Hashable {
         let hostID: Host.ID
         let generation: UInt64
@@ -621,6 +632,7 @@ package final class ConsoleStore {
             terminalTransportGenerations[id] = nil
             hostPlatforms[id] = nil
             hostPlatformGenerations[id] = nil
+            agentDetections[id] = nil
             gitHubDesktopRoutes[id] = nil
             terminalConnections.beginRemoveHost(id)
             agentTerminals.beginRemoveHost(id)
@@ -792,6 +804,7 @@ package final class ConsoleStore {
             store.shedInactiveMemory()
         }
         skillsCache.removeAll()
+        agentDetections.removeAll()
         agyModelsCache.removeAll()
         accountDirectoriesCache.removeAll()
         sessionUsageStores.removeAll()
@@ -1237,11 +1250,44 @@ package final class ConsoleStore {
     }
 
     package func availableAgentKinds(on hostID: Host.ID) async throws -> [SupportedAgentKind] {
-        try await projection(for: hostID).availableAgentKinds()
+        let projection = try projection(for: hostID)
+        let generation = projection.transportGeneration
+        let kinds = try await projection.availableAgentKinds()
+        rememberDetection(on: projection, askedOn: generation) { $0.kinds = kinds }
+        return kinds
     }
 
     package func availableTemplates(on hostID: Host.ID) async throws -> [AgentTemplate] {
-        try await projection(for: hostID).availableTemplates()
+        let projection = try projection(for: hostID)
+        let generation = projection.transportGeneration
+        let templates = try await projection.availableTemplates()
+        rememberDetection(on: projection, askedOn: generation) { $0.templates = templates }
+        return templates
+    }
+
+    /// What `hostID`'s connection reported the last time it answered for its
+    /// Agent kinds; nil when this connection has not answered yet.
+    package func detectedAgents(on hostID: Host.ID) -> StartAgentStore.DetectedAgents? {
+        guard let detection = agentDetections[hostID],
+            detection.generation == projections[hostID]?.transportGeneration,
+            let kinds = detection.kinds
+        else { return nil }
+        return StartAgentStore.DetectedAgents(kinds: kinds, templates: detection.templates)
+    }
+
+    /// Keeps an answer only when the Host and the connection that gave it are
+    /// still the ones in use.
+    private func rememberDetection(
+        on projection: any ConsoleHostProjection, askedOn generation: UInt64,
+        _ update: (inout AgentDetection) -> Void
+    ) {
+        let hostID = projection.host.id
+        guard projections[hostID] === projection, projection.transportGeneration == generation else { return }
+        var detection =
+            agentDetections[hostID].flatMap { $0.generation == generation ? $0 : nil }
+            ?? AgentDetection(generation: generation)
+        update(&detection)
+        agentDetections[hostID] = detection
     }
 
     @discardableResult

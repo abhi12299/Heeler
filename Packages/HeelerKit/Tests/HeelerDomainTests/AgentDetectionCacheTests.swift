@@ -1,0 +1,533 @@
+import Foundation
+import Testing
+
+import HeelerCore
+import HeelerChatCore
+import HeelerTransport
+import HeelerDomain
+import HeelerCoreTestSupport
+import HeelerChatCoreTestSupport
+import HeelerTransportTestSupport
+import HeelerDomainTestSupport
+
+/// New Agent opening on what a Host last reported while it asks again: the
+/// form over a scripted Host that can be held mid-ask.
+@MainActor
+@Suite("New Agent opens on the Agents a Host last reported", .timeLimit(.minutes(1)))
+struct StartAgentDetectionCacheTests {
+    private let hostA = Host.fixture(address: "a.example")
+    private let hostB = Host.fixture(address: "b.example")
+    private let recents = RecentLaunchStore(
+        defaults: UserDefaults(suiteName: "detection-\(UUID())") ?? .standard)
+
+    /// A Host's detection, with the memory `ConsoleStore` keeps of it: an ask
+    /// that succeeds is remembered, as the Console remembers it.
+    @MainActor
+    private final class ScriptedDetection {
+        var kinds: [Host.ID: [SupportedAgentKind]] = [:]
+        var templates: [Host.ID: [AgentTemplate]] = [:]
+        var kindsFailure: TransportError?
+        var templatesFailure: TransportError?
+        var known: [Host.ID: StartAgentStore.DetectedAgents] = [:]
+        var isHeld = false
+        private(set) var kindAsks = 0
+        private var waiters: [CheckedContinuation<Void, Never>] = []
+
+        var heldAsks: Int { waiters.count }
+
+        func release() {
+            isHeld = false
+            let resuming = waiters
+            waiters.removeAll()
+            for waiter in resuming { waiter.resume() }
+        }
+
+        private func hold() async {
+            guard isHeld else { return }
+            await withCheckedContinuation { waiters.append($0) }
+        }
+
+        func askTemplates(_ hostID: Host.ID) async throws -> [AgentTemplate] {
+            await hold()
+            if let templatesFailure { throw templatesFailure }
+            let found = templates[hostID] ?? []
+            known[hostID] = StartAgentStore.DetectedAgents(
+                kinds: known[hostID]?.kinds ?? [], templates: found)
+            return found
+        }
+
+        func askKinds(_ hostID: Host.ID) async throws -> [SupportedAgentKind] {
+            kindAsks += 1
+            await hold()
+            if let kindsFailure { throw kindsFailure }
+            let found = kinds[hostID] ?? []
+            known[hostID] = StartAgentStore.DetectedAgents(
+                kinds: found, templates: known[hostID]?.templates ?? [])
+            return found
+        }
+    }
+
+    private func form(_ detection: ScriptedDetection, selecting host: Host? = nil) -> StartAgentStore {
+        let form = StartAgentStore(
+            hosts: [hostA, hostB],
+            workspaces: { _ in [] },
+            existingAgentNames: { _ in [] },
+            discoverAgentKinds: { try await detection.askKinds($0) },
+            discoverTemplates: { try await detection.askTemplates($0) },
+            knownAgents: { detection.known[$0] },
+            remoteHome: { _ in "/home/dev" },
+            start: { _, _, _ in throw TransportError.cancelled },
+            awaitAgentVisible: { _ in },
+            recents: recents)
+        form.selectedHostID = (host ?? hostA).id
+        return form
+    }
+
+    private func until(
+        _ what: Comment, _ condition: @MainActor () -> Bool,
+        sourceLocation: SourceLocation = #_sourceLocation
+    ) async throws {
+        var budget = PollBudget(.seconds(15))
+        while budget.hasTimeLeft {
+            if condition() { break }
+            try await budget.nextPoll()
+        }
+        #expect(condition(), what, sourceLocation: sourceLocation)
+    }
+
+    private static func template(_ name: String, _ description: String = "") -> AgentTemplate {
+        AgentTemplate(name: name, description: description)
+    }
+
+    @Test func theFirstOpenForAHostWaitsForItsAnswer() async throws {
+        let detection = ScriptedDetection()
+        detection.kinds[hostA.id] = [.claude, .codex]
+        detection.isHeld = true
+        let form = form(detection)
+
+        let asking = Task { await form.discoverAgents() }
+        try await until("the ask reaches the Host") { detection.heldAsks == 1 }
+
+        #expect(form.agentDiscoveryState == .loading)
+        #expect(form.availableAgentKinds.isEmpty)
+        #expect(!form.isRefreshingAgents)
+
+        detection.release()
+        await asking.value
+        #expect(form.agentDiscoveryState == .loaded)
+        #expect(form.availableAgentKinds == [.claude, .codex])
+        #expect(form.selectedAgentKind == .claude)
+    }
+
+    @Test func aSecondOpenShowsTheLastAnswerWhileTheHostIsAskedAgain() async throws {
+        let detection = ScriptedDetection()
+        detection.kinds[hostA.id] = [.claude, .codex]
+        detection.templates[hostA.id] = [Self.template("review")]
+        recents.rememberAgentKind(.codex)
+        await form(detection).discoverAgents()
+
+        detection.kinds[hostA.id] = [.codex, .gemini]
+        detection.templates[hostA.id] = [Self.template("review"), Self.template("ship")]
+        detection.isHeld = true
+        let second = form(detection)
+        let asking = Task { await second.discoverAgents() }
+        try await until("the ask reaches the Host") { detection.heldAsks == 1 }
+
+        #expect(second.agentDiscoveryState == .loaded)
+        #expect(second.availableAgentKinds == [.claude, .codex])
+        #expect(second.availableTemplates == [Self.template("review")])
+        #expect(second.selectedAgentKind == .codex)
+        #expect(second.isRefreshingAgents)
+
+        detection.release()
+        await asking.value
+
+        #expect(second.agentDiscoveryState == .loaded)
+        #expect(second.availableAgentKinds == [.codex, .gemini])
+        #expect(second.availableTemplates == [Self.template("review"), Self.template("ship")])
+        #expect(second.selectedAgentKind == .codex)
+        #expect(!second.isRefreshingAgents)
+        #expect(detection.kindAsks == 2)
+    }
+
+    @Test func aLastAnswerWithNothingToOfferIsAskedForAgainBehindTheSpinner() async throws {
+        let detection = ScriptedDetection()
+        detection.known[hostA.id] = StartAgentStore.DetectedAgents(kinds: [])
+        detection.kinds[hostA.id] = [.claude]
+        detection.isHeld = true
+        let form = form(detection)
+
+        let asking = Task { await form.discoverAgents() }
+        try await until("the ask reaches the Host") { detection.heldAsks == 1 }
+
+        #expect(form.agentDiscoveryState == .loading)
+        detection.release()
+        await asking.value
+        #expect(form.availableAgentKinds == [.claude])
+    }
+
+    @Test func anAskThatFailsBehindTheLastAnswerLeavesItInPlace() async throws {
+        let detection = ScriptedDetection()
+        detection.kinds[hostA.id] = [.claude, .codex]
+        detection.templates[hostA.id] = [Self.template("review")]
+        await form(detection).discoverAgents()
+
+        detection.kindsFailure = .sshUnreachable(detail: "gone")
+        detection.templatesFailure = .sshUnreachable(detail: "gone")
+        let second = form(detection)
+        await second.discoverAgents()
+
+        #expect(second.agentDiscoveryState == .loaded)
+        #expect(second.availableAgentKinds == [.claude, .codex])
+        #expect(second.availableTemplates == [Self.template("review")])
+        #expect(second.selectedAgentKind == .claude)
+        #expect(!second.isRefreshingAgents)
+    }
+
+    @Test func anAskThatFailedBehindTheLastAnswerIsMadeAgainOnceTheHostIsBack() async throws {
+        let detection = ScriptedDetection()
+        detection.kinds[hostA.id] = [.claude, .codex]
+        await form(detection).discoverAgents()
+        detection.kindsFailure = .sshUnreachable(detail: "gone")
+        let second = form(detection)
+        await second.discoverAgents()
+        second.selectedAgentKind = .codex
+
+        detection.kindsFailure = nil
+        detection.kinds[hostA.id] = [.claude, .codex, .gemini]
+        await second.rediscoverAgentsAfterReconnect()
+
+        #expect(second.availableAgentKinds == [.claude, .codex, .gemini])
+        #expect(second.selectedAgentKind == .codex)
+
+        let asks = detection.kindAsks
+        await second.rediscoverAgentsAfterReconnect()
+        #expect(detection.kindAsks == asks)
+    }
+
+    @Test func aPickMadeWhileTheHostIsAskedAgainStaysWhenTheHostStillHasIt() async throws {
+        let detection = ScriptedDetection()
+        detection.kinds[hostA.id] = [.claude, .codex]
+        await form(detection).discoverAgents()
+
+        detection.kinds[hostA.id] = [.gemini, .codex]
+        detection.isHeld = true
+        let second = form(detection)
+        let asking = Task { await second.discoverAgents() }
+        try await until("the ask reaches the Host") { detection.heldAsks == 1 }
+        #expect(second.selectedAgentKind == .claude)
+        second.selectedAgentKind = .codex
+
+        detection.release()
+        await asking.value
+
+        #expect(second.availableAgentKinds == [.gemini, .codex])
+        #expect(second.selectedAgentKind == .codex)
+        #expect(second.selectedTemplate == nil)
+    }
+
+    @Test func aPickTheHostNoLongerHasFallsBackAsDetectionPicks() async throws {
+        let detection = ScriptedDetection()
+        detection.kinds[hostA.id] = [.claude, .codex, .gemini]
+        await form(detection).discoverAgents()
+
+        detection.kinds[hostA.id] = [.gemini, .claude]
+        detection.isHeld = true
+        recents.rememberAgentKind(.claude)
+        let second = form(detection)
+        let asking = Task { await second.discoverAgents() }
+        try await until("the ask reaches the Host") { detection.heldAsks == 1 }
+        second.selectedAgentKind = .codex
+
+        detection.release()
+        await asking.value
+
+        #expect(second.availableAgentKinds == [.gemini, .claude])
+        #expect(second.selectedAgentKind == .claude)
+    }
+
+    @Test func aTemplatePickedWhileTheHostIsAskedAgainFollowsTheHostsTemplates() async throws {
+        let detection = ScriptedDetection()
+        detection.kinds[hostA.id] = [.claude]
+        detection.templates[hostA.id] = [Self.template("review"), Self.template("ship")]
+        await form(detection).discoverAgents()
+
+        detection.templates[hostA.id] = [Self.template("review", "Reads a change")]
+        detection.isHeld = true
+        let kept = form(detection)
+        var asking = Task { await kept.discoverAgents() }
+        try await until("the ask reaches the Host") { detection.heldAsks == 1 }
+        kept.selectedAgent = .template(Self.template("review"))
+        detection.release()
+        await asking.value
+
+        #expect(kept.selectedTemplate == Self.template("review", "Reads a change"))
+        #expect(kept.selectedAgentKind == nil)
+
+        detection.templates[hostA.id] = [Self.template("ship")]
+        detection.isHeld = true
+        let gone = form(detection)
+        asking = Task { await gone.discoverAgents() }
+        try await until("the ask reaches the Host") { detection.heldAsks == 1 }
+        gone.selectedAgent = .template(Self.template("review", "Reads a change"))
+        detection.release()
+        await asking.value
+
+        #expect(gone.selectedTemplate == nil)
+        #expect(gone.selectedAgentKind == .claude)
+    }
+
+    @Test func anotherHostNeverOpensOnThisHostsAnswer() async throws {
+        let detection = ScriptedDetection()
+        detection.kinds[hostA.id] = [.claude, .codex]
+        detection.kinds[hostB.id] = [.gemini]
+        await form(detection).discoverAgents()
+
+        detection.isHeld = true
+        let other = form(detection, selecting: hostB)
+        let asking = Task { await other.discoverAgents() }
+        try await until("the ask reaches the Host") { detection.heldAsks == 1 }
+
+        #expect(other.agentDiscoveryState == .loading)
+        #expect(other.availableAgentKinds.isEmpty)
+        #expect(other.selectedAgentKind == nil)
+
+        detection.release()
+        await asking.value
+        #expect(other.availableAgentKinds == [.gemini])
+    }
+
+    @Test func switchingHostsInTheFormOpensEachOnItsOwnAnswer() async throws {
+        let detection = ScriptedDetection()
+        detection.kinds[hostA.id] = [.claude, .codex]
+        detection.kinds[hostB.id] = [.gemini]
+        await form(detection).discoverAgents()
+
+        detection.isHeld = true
+        let form = form(detection)
+        let askingA = Task { await form.discoverAgents() }
+        try await until("the ask reaches the first Host") { detection.heldAsks == 1 }
+        #expect(form.availableAgentKinds == [.claude, .codex])
+
+        // The view's task for the Host restarts when the Host changes.
+        form.selectedHostID = hostB.id
+        askingA.cancel()
+        #expect(form.agentDiscoveryState == .idle)
+        #expect(form.availableAgentKinds.isEmpty)
+        #expect(!form.isRefreshingAgents)
+        let askingB = Task { await form.discoverAgents() }
+        try await until("the ask reaches the second Host") { detection.heldAsks == 2 }
+        #expect(form.agentDiscoveryState == .loading)
+        #expect(form.availableAgentKinds.isEmpty)
+
+        detection.release()
+        await askingA.value
+        await askingB.value
+        #expect(form.availableAgentKinds == [.gemini])
+        #expect(form.selectedAgentKind == .gemini)
+
+        detection.isHeld = true
+        form.selectedHostID = hostA.id
+        let back = Task { await form.discoverAgents() }
+        try await until("the ask reaches the first Host again") { detection.heldAsks == 1 }
+        #expect(form.agentDiscoveryState == .loaded)
+        #expect(form.availableAgentKinds == [.claude, .codex])
+        detection.release()
+        await back.value
+    }
+
+    @Test func detectAgainAsksTheHostBehindTheSpinner() async throws {
+        let detection = ScriptedDetection()
+        detection.kinds[hostA.id] = [.claude, .codex]
+        let form = form(detection)
+        await form.discoverAgents()
+
+        detection.kinds[hostA.id] = [.codex]
+        detection.isHeld = true
+        let asking = Task { await form.detectAgentsAgain() }
+        try await until("the ask reaches the Host") { detection.heldAsks == 1 }
+
+        #expect(form.agentDiscoveryState == .loading)
+        #expect(form.availableAgentKinds.isEmpty)
+
+        detection.release()
+        await asking.value
+        #expect(form.agentDiscoveryState == .loaded)
+        #expect(form.availableAgentKinds == [.codex])
+    }
+}
+
+/// What the Console remembers of each Host's Agent detection, and what makes
+/// it forget.
+@MainActor
+@Suite("The Console remembers a Host's Agent detection", .timeLimit(.minutes(1)))
+struct ConsoleAgentDetectionCacheTests {
+    private static nonisolated let fastPolicy = ReconnectPolicy(
+        initialDelay: .milliseconds(10), multiplier: 2, maxDelay: .milliseconds(50))
+
+    private actor Transports {
+        private var remaining: [ScriptedTransport]
+
+        init(_ transports: [ScriptedTransport]) { remaining = transports }
+
+        func next() throws -> ScriptedTransport {
+            guard !remaining.isEmpty else {
+                throw TransportError.sshUnreachable(detail: "no transport left")
+            }
+            return remaining.removeFirst()
+        }
+    }
+
+    private func connected(_ transports: [Host: [ScriptedTransport]]) async throws -> ConsoleStore {
+        let queues = Dictionary(
+            uniqueKeysWithValues: transports.map { ($0.key.id, Transports($0.value)) })
+        let pins = PinnedAgentsStore(
+            defaults: UserDefaults(suiteName: "detection-pins-\(UUID())") ?? .standard)
+        let store = ConsoleStore(snapshotRetryDelay: .milliseconds(10), pins: pins) { host, subscriptions in
+            EventsSession(
+                subscriptions: subscriptions,
+                connect: {
+                    guard let queue = queues[host.id] else {
+                        throw TransportError.sshUnreachable(detail: "unscripted host")
+                    }
+                    return try await queue.next()
+                },
+                reconnectPolicy: Self.fastPolicy,
+                keepalive: nil)
+        }
+        store.setHosts(Array(transports.keys))
+        await store.resume()
+        try await until("the Hosts connect") {
+            transports.keys.allSatisfy { store.hostStatuses[$0.id] == .connected }
+        }
+        return store
+    }
+
+    private func until(
+        _ what: Comment, _ condition: @MainActor () async -> Bool,
+        sourceLocation: SourceLocation = #_sourceLocation
+    ) async throws {
+        var budget = PollBudget(.seconds(15))
+        while budget.hasTimeLeft {
+            if await condition() { break }
+            try await budget.nextPoll()
+        }
+        #expect(await condition(), what, sourceLocation: sourceLocation)
+    }
+
+    @Test func anAnsweredAskIsRememberedForItsHostOnly() async throws {
+        let hostA = Host.fixture(address: "a.example")
+        let hostB = Host.fixture(address: "b.example")
+        let transportA = ScriptedTransport()
+        await transportA.setAvailableAgentKinds([.claude, .codex])
+        let store = try await connected([hostA: [transportA], hostB: [ScriptedTransport()]])
+        defer { store.setHosts([]) }
+
+        #expect(store.detectedAgents(on: hostA.id) == nil)
+        _ = try await store.availableTemplates(on: hostA.id)
+        #expect(store.detectedAgents(on: hostA.id) == nil)
+
+        #expect(try await store.availableAgentKinds(on: hostA.id) == [.claude, .codex])
+
+        #expect(store.detectedAgents(on: hostA.id) == StartAgentStore.DetectedAgents(kinds: [.claude, .codex]))
+        #expect(store.detectedAgents(on: hostB.id) == nil)
+    }
+
+    @Test func anAskThatFailsKeepsTheLastAnswer() async throws {
+        let host = Host.fixture()
+        let transport = ScriptedTransport()
+        await transport.setAvailableAgentKinds([.claude])
+        let store = try await connected([host: [transport]])
+        defer { store.setHosts([]) }
+        _ = try await store.availableAgentKinds(on: host.id)
+
+        await transport.setAvailableAgentKinds([], failure: .sshUnreachable(detail: "gone"))
+        await #expect(throws: TransportError.self) {
+            try await store.availableAgentKinds(on: host.id)
+        }
+
+        #expect(store.detectedAgents(on: host.id) == StartAgentStore.DetectedAgents(kinds: [.claude]))
+    }
+
+    @Test func aLaterAnswerReplacesTheLastOne() async throws {
+        let host = Host.fixture()
+        let transport = ScriptedTransport()
+        await transport.setAvailableAgentKinds([.claude])
+        let store = try await connected([host: [transport]])
+        defer { store.setHosts([]) }
+        _ = try await store.availableAgentKinds(on: host.id)
+
+        await transport.setAvailableAgentKinds([.codex])
+        _ = try await store.availableAgentKinds(on: host.id)
+
+        #expect(store.detectedAgents(on: host.id) == StartAgentStore.DetectedAgents(kinds: [.codex]))
+    }
+
+    @Test func anEditedHostIsForgotten() async throws {
+        let host = Host.fixture()
+        let first = ScriptedTransport()
+        await first.setAvailableAgentKinds([.claude])
+        let store = try await connected([host: [first, ScriptedTransport()]])
+        defer { store.setHosts([]) }
+        _ = try await store.availableAgentKinds(on: host.id)
+        #expect(store.detectedAgents(on: host.id) != nil)
+
+        var edited = host
+        edited.username = "someone-else"
+        store.setHosts([edited])
+
+        #expect(store.detectedAgents(on: host.id) == nil)
+        try await until("the edited Host connects") { store.hostStatuses[host.id] == .connected }
+        #expect(store.detectedAgents(on: host.id) == nil)
+    }
+
+    @Test func aRemovedHostIsForgotten() async throws {
+        let host = Host.fixture()
+        let first = ScriptedTransport()
+        await first.setAvailableAgentKinds([.claude])
+        let store = try await connected([host: [first, ScriptedTransport()]])
+        defer { store.setHosts([]) }
+        _ = try await store.availableAgentKinds(on: host.id)
+        #expect(store.detectedAgents(on: host.id) != nil)
+
+        store.setHosts([])
+        #expect(store.detectedAgents(on: host.id) == nil)
+        store.setHosts([host])
+        try await until("the Host connects again") { store.hostStatuses[host.id] == .connected }
+
+        #expect(store.detectedAgents(on: host.id) == nil)
+    }
+
+    @Test func aReplacedConnectionIsForgotten() async throws {
+        let host = Host.fixture()
+        let first = ScriptedTransport()
+        await first.setAvailableAgentKinds([.claude])
+        let second = ScriptedTransport()
+        let store = try await connected([host: [first, second]])
+        defer { store.setHosts([]) }
+        _ = try await store.availableAgentKinds(on: host.id)
+        #expect(store.detectedAgents(on: host.id) != nil)
+        #expect(store.hostConnectionGenerations[host.id] == 0)
+
+        try await first.close()
+        try await until("the replacement connects") {
+            store.hostConnectionGenerations[host.id] == 1 && store.hostStatuses[host.id] == .connected
+        }
+
+        #expect(store.detectedAgents(on: host.id) == nil)
+    }
+
+    @Test func aMemoryWarningForgetsEveryHost() async throws {
+        let host = Host.fixture()
+        let transport = ScriptedTransport()
+        await transport.setAvailableAgentKinds([.claude])
+        let store = try await connected([host: [transport]])
+        defer { store.setHosts([]) }
+        _ = try await store.availableAgentKinds(on: host.id)
+        #expect(store.detectedAgents(on: host.id) != nil)
+
+        store.handleMemoryWarning()
+
+        #expect(store.detectedAgents(on: host.id) == nil)
+    }
+}
