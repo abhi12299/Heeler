@@ -246,6 +246,74 @@ struct StartAgentDetectionCacheTests {
         #expect(second.selectedAgentKind == .claude)
     }
 
+    @Test func anUntouchedFormPicksAgainFromTheNewAnswerAsDetectionWould() async throws {
+        let detection = ScriptedDetection()
+        recents.rememberAgentKind(.codex)
+        detection.known[hostA.id] = StartAgentStore.DetectedAgents(kinds: [.claude])
+        detection.kinds[hostA.id] = [.claude, .codex]
+        detection.isHeld = true
+        let form = form(detection)
+        let asking = Task { await form.discoverAgents() }
+        try await until("the ask reaches the Host") { detection.heldAsks == 1 }
+        #expect(form.selectedAgentKind == .claude)
+
+        detection.release()
+        await asking.value
+
+        #expect(form.selectedAgentKind == .codex)
+    }
+
+    @Test func aPickOfTheKindTheFormOpenedOnIsStillAPick() async throws {
+        let detection = ScriptedDetection()
+        recents.rememberAgentKind(.codex)
+        detection.known[hostA.id] = StartAgentStore.DetectedAgents(kinds: [.claude])
+        detection.kinds[hostA.id] = [.claude, .codex]
+        detection.isHeld = true
+        let form = form(detection)
+        let asking = Task { await form.discoverAgents() }
+        try await until("the ask reaches the Host") { detection.heldAsks == 1 }
+        form.selectedAgent = .kind(.claude)
+
+        detection.release()
+        await asking.value
+
+        #expect(form.selectedAgentKind == .claude)
+    }
+
+    @Test func aHostWithTemplatesAndAShellThatFailsOpensOnItsTemplates() async throws {
+        let detection = ScriptedDetection()
+        detection.templates[hostA.id] = [Self.template("review"), Self.template("ship")]
+        detection.kindsFailure = .sshUnreachable(detail: "no shell")
+        let first = form(detection)
+        await first.discoverAgents()
+        guard case .failed = first.agentDiscoveryState else {
+            Issue.record("The first open reads \(first.agentDiscoveryState)")
+            return
+        }
+        #expect(first.selectedTemplate == Self.template("review"))
+
+        detection.isHeld = true
+        let second = form(detection)
+        let asking = Task { await second.discoverAgents() }
+        try await until("the ask reaches the Host") { detection.heldAsks == 1 }
+
+        #expect(second.agentDiscoveryState == .loaded)
+        #expect(second.availableAgentKinds.isEmpty)
+        #expect(second.availableTemplates == first.availableTemplates)
+        #expect(second.selectedTemplate == Self.template("review"))
+        #expect(second.isRefreshingAgents)
+        second.selectedAgent = .template(Self.template("ship"))
+
+        detection.release()
+        await asking.value
+
+        // As the open that waited ends: the shell's failure, over the Templates.
+        #expect(second.agentDiscoveryState == first.agentDiscoveryState)
+        #expect(second.availableTemplates == first.availableTemplates)
+        #expect(second.selectedTemplate == Self.template("ship"))
+        #expect(!second.isRefreshingAgents)
+    }
+
     @Test func aTemplatePickedWhileTheHostIsAskedAgainFollowsTheHostsTemplates() async throws {
         let detection = ScriptedDetection()
         detection.kinds[hostA.id] = [.claude]
@@ -584,6 +652,29 @@ struct ConsoleAgentDetectionCacheTests {
         #expect(store.detectedAgents(on: host.id) == StartAgentStore.DetectedAgents(kinds: [.codex]))
     }
 
+    @Test func twoAsksOnOneConnectionKeepTheOneAskedLast() async throws {
+        let host = Host.fixture()
+        let transport = ScriptedTransport()
+        let store = try await connected([host: [transport]])
+        defer { store.setHosts([]) }
+
+        let earlierGate = ScriptedTransportCallGate()
+        await transport.setAvailableAgentKinds([.claude], gate: earlierGate)
+        let earlier = Task { try? await store.availableAgentKinds(on: host.id) }
+        await earlierGate.waitForEntry()
+        let laterGate = ScriptedTransportCallGate()
+        await transport.setAvailableAgentKinds([.codex], gate: laterGate)
+        let later = Task { try? await store.availableAgentKinds(on: host.id) }
+        await laterGate.waitForEntry()
+
+        await laterGate.open()
+        #expect(await later.value == [.codex])
+        await earlierGate.open()
+        #expect(await earlier.value == [.claude])
+
+        #expect(store.detectedAgents(on: host.id) == StartAgentStore.DetectedAgents(kinds: [.codex]))
+    }
+
     @Test func aMemoryWarningForgetsEveryHost() async throws {
         let host = Host.fixture()
         let transport = ScriptedTransport()
@@ -604,6 +695,142 @@ struct ConsoleAgentDetectionCacheTests {
 @MainActor
 @Suite("A Rex Host's Agent detection goes with its server", .timeLimit(.minutes(1)))
 struct RexAgentDetectionCacheTests {
+    /// The Host's Agent discovery, each ask answered as scripted when it
+    /// arrived and held for as long as its gate is shut.
+    private actor ScriptedProjects: RexHostProjects {
+        private var found = HerdrCoreLaunch.InstalledAgents(kinds: [], openCodeVersion: nil)
+        private var nextGate: ScriptedTransportCallGate?
+
+        func script(_ found: HerdrCoreLaunch.InstalledAgents, gate: ScriptedTransportCallGate? = nil) {
+            self.found = found
+            nextGate = gate
+        }
+
+        func discoverRexAgents() async throws -> HerdrCoreLaunch.InstalledAgents {
+            let found = found
+            let gate = nextGate
+            nextGate = nil
+            await gate?.waitUntilOpen()
+            return found
+        }
+
+        private var unscripted: TransportError { .hostFeatureUnavailable(feature: "unscripted") }
+        func listSkills(_ query: SkillListQuery) async throws -> [AgentSkill] { throw unscripted }
+        func readSkillFile(atPath path: String) async throws -> String { throw unscripted }
+        func listUntrackedDirectory(_ request: UntrackedDirectoryRequest) async throws -> UntrackedDirectoryListing {
+            throw unscripted
+        }
+        func readChanges(_ request: ChangesReadRequest) async throws -> CheckoutChangesRead { throw unscripted }
+        func readFilePatch(_ request: FilePatchRequest) async throws -> FilePatch { throw unscripted }
+        func readCommitLog(_ request: CommitLogRequest) async throws -> CommitLogPage { throw unscripted }
+        func readCommit(_ request: CommitDetailRequest) async throws -> CommitDetail { throw unscripted }
+        func hostHomeDirectory() async throws -> String { "/home/dev" }
+        func checkouts(for directories: [String]) async throws -> [String: HostCheckout] { [:] }
+        func runGitCommand(_ command: GitCommand) async throws -> GitCommandResult { throw unscripted }
+    }
+
+    private static let shellCreators: JSONValue = [
+        "creators": [
+            [
+                "flavors": [
+                    [
+                        "flavor": .string(RexNewTerminal.shellFlavor),
+                        "options_schema": [
+                            "properties": [
+                                "command": ["type": "array", "items": ["type": "string"]],
+                                "cwd": ["type": "string"],
+                                "login": ["type": "boolean"],
+                                "interactive": ["type": "boolean"],
+                            ]
+                        ],
+                    ]
+                ]
+            ]
+        ]
+    ]
+
+    /// A Console over one SSH connection whose link can be replaced once, to
+    /// the same server instance.
+    private func console(
+        _ projects: ScriptedProjects
+    ) async throws -> (store: ConsoleStore, host: Host, first: FakeRexServer, connection: ScriptedRexHost) {
+        let world = FakeRexWorld(sessions: [RexChatRig.studio()])
+        var servers: [FakeRexServer] = []
+        for _ in 0..<2 {
+            let server = FakeRexServer()
+            await world.install(on: server)
+            await server.answer("block_creator.list", with: .result(Self.shellCreators))
+            servers.append(server)
+        }
+        let connection = ScriptedRexHost(control: servers.map { .server($0) }, projects: projects)
+        let dialer = RexHostSessionDialer([connection])
+        let host = Host(
+            name: "Rex", address: "rex.example", username: "dev", serverKind: .rex,
+            rexSocket: RexSocket(path: RexChatRig.socket))
+        let store = ConsoleStore(
+            makeSession: { _, subscriptions in
+                EventsSession(
+                    subscriptions: subscriptions,
+                    connect: { throw TransportError.sshUnreachable(detail: "not a Herdr TUI Host") },
+                    keepalive: nil)
+            },
+            makeRexSession: { _ in
+                RexHostSession(
+                    storedSocket: host.rexSocket, connect: { try await dialer.dial($0, $1) },
+                    reconnectPolicy: ReconnectPolicy(
+                        initialDelay: .milliseconds(10), multiplier: 1, maxDelay: .milliseconds(10)))
+            })
+        store.setHosts([host])
+        await store.resume()
+        try await until("the Rex Host") {
+            store.hostStatuses[host.id] == .connected && !store.hostsAwaitingSnapshot.contains(host.id)
+        }
+        return (store, host, servers[0], connection)
+    }
+
+    private func until(
+        _ what: Comment, _ condition: @MainActor () async -> Bool,
+        sourceLocation: SourceLocation = #_sourceLocation
+    ) async throws {
+        var budget = PollBudget(.seconds(15))
+        while budget.hasTimeLeft {
+            if await condition() { break }
+            try await budget.nextPoll()
+        }
+        #expect(await condition(), what, sourceLocation: sourceLocation)
+    }
+
+    @Test func anAnswerIsRememberedWhileTheLinkHolds() async throws {
+        let projects = ScriptedProjects()
+        await projects.script(.init(kinds: [.claude, .opencode], openCodeVersion: "opencode v2.2.5"))
+        let (store, host, _, _) = try await console(projects)
+        defer { store.setHosts([]) }
+
+        #expect(try await store.availableAgentKinds(on: host.id) == [.claude, .opencode])
+
+        #expect(store.detectedAgents(on: host.id) == StartAgentStore.DetectedAgents(kinds: [.claude, .opencode]))
+    }
+
+    @Test func anAnswerHeldAcrossAReplacedLinkIsNoAnswer() async throws {
+        let projects = ScriptedProjects()
+        let gate = ScriptedTransportCallGate()
+        await projects.script(.init(kinds: [.claude, .opencode], openCodeVersion: "opencode v2.2.5"), gate: gate)
+        let (store, host, first, connection) = try await console(projects)
+        defer { store.setHosts([]) }
+
+        let held = Task { try? await store.availableAgentKinds(on: host.id) }
+        await gate.waitForEntry()
+        await first.close(.goingAway)
+        try await until("the link to the same server") {
+            await connection.servers.count == 2
+                && store.hostStatuses[host.id] == .connected && !store.hostsAwaitingSnapshot.contains(host.id)
+        }
+        await gate.open()
+
+        #expect(await held.value == nil)
+        #expect(store.detectedAgents(on: host.id) == nil)
+    }
+
     @Test func anotherServerDropsWhatDetectionTold() async throws {
         let world = FakeRexWorld(sessions: [RexChatRig.studio()])
         let rig = try await RexChatRig.start(FakeRexChatBlock(lines: []), world: world, servers: 2)

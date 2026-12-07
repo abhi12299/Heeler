@@ -172,11 +172,14 @@ package final class ConsoleStore {
         /// The projection's `agentDetectionRevision` when the kinds landed.
         var revision: UInt64 = 0
         var templates: [AgentTemplate] = []
-        /// The connection each answer was asked on, so that one asked on an
-        /// older connection never replaces a newer one.
-        var kindsGeneration: UInt64 = 0
-        var templatesGeneration: UInt64 = 0
+        /// Which ask each answer came from, so that one asked earlier never
+        /// replaces one asked later, on the same connection or an older one.
+        var kindsAsk: UInt64 = 0
+        var templatesAsk: UInt64 = 0
     }
+    /// Counts the asks in the order they start. Never reset, since an ask
+    /// outlives a memory warning.
+    @ObservationIgnored private var agentDetectionAsks: UInt64 = 0
     private struct AccountDirectoriesCacheKey: Hashable {
         let hostID: Host.ID
         let generation: UInt64
@@ -1259,39 +1262,45 @@ package final class ConsoleStore {
 
     package func availableAgentKinds(on hostID: Host.ID) async throws -> [SupportedAgentKind] {
         let projection = try projection(for: hostID)
-        let generation = projection.transportGeneration
+        agentDetectionAsks &+= 1
+        let ask = agentDetectionAsks
+        let revision = projection.agentDetectionRevision
         let kinds = try await projection.availableAgentKinds()
         rememberDetection(on: projection) { detection in
-            guard generation >= detection.kindsGeneration else { return }
+            // An answer the Host has since dropped its part of is not kept:
+            // the form that asked still has it, and the next open asks again.
+            guard ask > detection.kindsAsk, projection.agentDetectionRevision == revision else { return }
             detection.kinds = kinds
-            detection.kindsGeneration = generation
-            detection.revision = projection.agentDetectionRevision
+            detection.kindsAsk = ask
+            detection.revision = revision
         }
         return kinds
     }
 
     package func availableTemplates(on hostID: Host.ID) async throws -> [AgentTemplate] {
         let projection = try projection(for: hostID)
-        let generation = projection.transportGeneration
+        agentDetectionAsks &+= 1
+        let ask = agentDetectionAsks
         let templates = try await projection.availableTemplates()
         rememberDetection(on: projection) { detection in
-            guard generation >= detection.templatesGeneration else { return }
+            guard ask > detection.templatesAsk else { return }
             detection.templates = templates
-            detection.templatesGeneration = generation
+            detection.templatesAsk = ask
         }
         return templates
     }
 
-    /// What `hostID` reported the last time it answered for its Agent kinds,
-    /// on this connection or one before it; nil when it has not answered, or
-    /// has since dropped what a launch from that list needs.
+    /// What `hostID` last answered, on this connection or one before it: its
+    /// Agent kinds, unless it has since dropped what a launch from that list
+    /// needs, and its Templates. Templates alone are an answer, since a Host
+    /// whose shell fails detection still starts them. Nil when neither is.
     package func detectedAgents(on hostID: Host.ID) -> StartAgentStore.DetectedAgents? {
         guard let projection = projections[hostID], let detection = agentDetections[hostID],
-            detection.projection == ObjectIdentifier(projection),
-            detection.revision == projection.agentDetectionRevision,
-            let kinds = detection.kinds
+            detection.projection == ObjectIdentifier(projection)
         else { return nil }
-        return StartAgentStore.DetectedAgents(kinds: kinds, templates: detection.templates)
+        let kinds = detection.revision == projection.agentDetectionRevision ? detection.kinds : nil
+        guard kinds != nil || !detection.templates.isEmpty else { return nil }
+        return StartAgentStore.DetectedAgents(kinds: kinds ?? [], templates: detection.templates)
     }
 
     /// Keeps an answer only while the Host that gave it is still listed as it

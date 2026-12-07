@@ -154,6 +154,7 @@ struct HerdrCoreLaunchTests {
                 existingAgentNames: { existingNames.union(store.takenAgentNames(on: $0)) },
                 discoverAgentKinds: { try await store.availableAgentKinds(on: $0) },
                 discoverTemplates: { try await store.availableTemplates(on: $0) },
+                knownAgents: { store.detectedAgents(on: $0) },
                 startTemplate: { try await store.startTemplate($0, on: $1) },
                 remoteHome: { try await store.remoteHomeDirectory(on: $0) },
                 start: { params, destination, hostID in
@@ -1444,6 +1445,30 @@ struct HerdrCoreLaunchTests {
 
         #expect(await fixture.transport.templateRuns == 1)
         #expect(form.state == .started(ConsoleAgent.ID(hostID: host.id, paneID: "t101")))
+    }
+
+    @Test func aSecondOpenWithTheShellStillFailingEndsAsTheFirst() async throws {
+        let fixture = try await Fixture(host: host, shell: nil)
+        defer { fixture.finish() }
+        await fixture.transport.setTemplates([Self.template("reviewer")])
+        let first = fixture.startAgentForm()
+        await first.discoverAgents()
+
+        let known = try #require(fixture.store.detectedAgents(on: host.id))
+        #expect(known.kinds.isEmpty)
+        #expect(known.templates.map(\.name) == ["reviewer"])
+
+        let second = fixture.startAgentForm()
+        await second.discoverAgents()
+        second.selectExistingWorkspace(fixture.derived)
+
+        guard case .failed = second.agentDiscoveryState else {
+            Issue.record("Discovery reads \(second.agentDiscoveryState)")
+            return
+        }
+        #expect(second.agentDiscoveryState == first.agentDiscoveryState)
+        #expect(second.selectedTemplate?.name == "reviewer")
+        #expect(second.canSubmit)
     }
 
     // MARK: Directory browsing

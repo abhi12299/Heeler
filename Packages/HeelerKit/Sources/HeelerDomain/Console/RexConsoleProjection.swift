@@ -1246,9 +1246,15 @@ package final class RexConsoleProjection: ConsoleHostProjection {
             await ensureCommandSchema(on: server)
         }
         guard acceptsAgentCommand else { throw Self.unavailable }
+        // An answer read over a link since replaced is none, even when the
+        // new link reached the same server: what it told was dropped with the
+        // link, and is for the ask made on the new one to tell again.
+        let revision = agentDetectionRevision
         let (server, projects) = try await agentDiscoveryConnection()
         let found = try await projects.discoverRexAgents()
-        guard self.server == server else { throw TransportError.rexServerGone }
+        guard self.server == server, agentDetectionRevision == revision else {
+            throw TransportError.rexServerGone
+        }
         openCodeVersion = found.openCodeVersion
         return found.kinds
     }

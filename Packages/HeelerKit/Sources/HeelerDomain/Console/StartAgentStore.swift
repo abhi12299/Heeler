@@ -441,6 +441,7 @@ package final class StartAgentStore {
     /// remembered Launch Preset when available.
     package var selectedAgentKind: SupportedAgentKind? {
         didSet {
+            if !isChoosingAgent { agentWasPicked = true }
             if selectedAgentKind != nil { selectedTemplate = nil }
             guard selectedAgentKind != oldValue else { return }
             if let selectedPreset, selectedPreset.kind == selectedAgentKind {
@@ -455,6 +456,7 @@ package final class StartAgentStore {
     package var selectedPresetID: LaunchPreset.ID? {
         didSet {
             guard !isApplyingAutomaticPreset else { return }
+            if !isChoosingAgent { agentWasPicked = true }
             if selectedPresetID == nil {
                 if oldValue != nil, let selectedAgentKind {
                     recents.rememberPreset(nil, for: selectedAgentKind)
@@ -500,7 +502,22 @@ package final class StartAgentStore {
     }
     /// The Template selected in place of a kind.
     package var selectedTemplate: AgentTemplate? {
-        didSet { if selectedTemplate != nil { selectedAgentKind = nil } }
+        didSet {
+            if !isChoosingAgent { agentWasPicked = true }
+            if selectedTemplate != nil { selectedAgentKind = nil }
+        }
+    }
+    /// Whether the kind, Launch Preset or Template was picked in the form
+    /// since detection last chose one. A choice detection made is made again
+    /// from each new answer; a pick is kept while the Host still has it.
+    @ObservationIgnored private var agentWasPicked = false
+    @ObservationIgnored private var isChoosingAgent = false
+
+    private func choosingAgent(_ body: () -> Void) {
+        let previous = isChoosingAgent
+        isChoosingAgent = true
+        defer { isChoosingAgent = previous }
+        body()
     }
     /// Either one, as the form's picker holds it. Choosing a preset from the
     /// menu selects both the preset and its harness, so the picker reads back
@@ -1086,7 +1103,7 @@ package final class StartAgentStore {
             agentDiscoveryState = .idle
         } catch {
             guard isCurrentDiscovery(run, on: hostID) else { return }
-            selectedTemplate = templates.first
+            choosingAgent { selectedTemplate = templates.first }
             agentDiscoveryState = .failed(Self.discoveryMessage(for: error))
         }
     }
@@ -1114,6 +1131,13 @@ package final class StartAgentStore {
         } catch {
             guard isCurrentDiscovery(run, on: hostID) else { return }
             agentRefreshFailed = true
+            // With no kind showing there is no list for the failure to hide:
+            // this is the Host whose shell fails and whose Templates start
+            // without it, and it ends as an open that waited does.
+            guard availableAgentKinds.isEmpty, state != .starting else { return }
+            availableTemplates = asked ?? availableTemplates
+            keepAgentChoice()
+            agentDiscoveryState = .failed(Self.discoveryMessage(for: error))
         }
     }
 
@@ -1123,41 +1147,50 @@ package final class StartAgentStore {
 
     private func clearAgents() {
         availableAgentKinds = []
-        withAutomaticPreset {
-            selectedAgentKind = nil
-            selectedPresetID = nil
-        }
         availableTemplates = []
-        selectedTemplate = nil
+        clearAgentChoice()
+    }
+
+    private func clearAgentChoice() {
+        choosingAgent {
+            withAutomaticPreset {
+                selectedAgentKind = nil
+                selectedPresetID = nil
+            }
+            selectedTemplate = nil
+        }
+        agentWasPicked = false
     }
 
     /// The kind last started when the Host has it, else its first; a Host with
     /// no kind starts on its first Template.
     private func selectDefaultAgent() {
-        if let remembered = recents.agentKind, availableAgentKinds.contains(remembered) {
-            selectedAgentKind = remembered
-        } else {
-            selectedAgentKind = availableAgentKinds.first
+        choosingAgent {
+            if let remembered = recents.agentKind, availableAgentKinds.contains(remembered) {
+                selectedAgentKind = remembered
+            } else {
+                selectedAgentKind = availableAgentKinds.first
+            }
+            if availableAgentKinds.isEmpty { selectedTemplate = availableTemplates.first }
         }
-        if availableAgentKinds.isEmpty { selectedTemplate = availableTemplates.first }
     }
 
-    /// Keeps the pick across a new answer when the Host still has it, and
-    /// picks as detection does when it does not.
+    /// Across a new answer, keeps a pick made in the form while the Host
+    /// still has it. A choice nobody made, and a pick the Host no longer has,
+    /// are chosen again as detection chooses, so an untouched form starts
+    /// what it would have had it waited for this answer.
     private func keepAgentChoice() {
-        if let picked = selectedTemplate {
-            if let current = availableTemplates.first(where: { $0.id == picked.id }) {
-                if current != picked { selectedTemplate = current }
+        if agentWasPicked {
+            if let picked = selectedTemplate {
+                if let current = availableTemplates.first(where: { $0.id == picked.id }) {
+                    if current != picked { choosingAgent { selectedTemplate = current } }
+                    return
+                }
+            } else if let selectedAgentKind, availableAgentKinds.contains(selectedAgentKind) {
                 return
             }
-        } else if let selectedAgentKind, availableAgentKinds.contains(selectedAgentKind) {
-            return
         }
-        withAutomaticPreset {
-            selectedAgentKind = nil
-            selectedPresetID = nil
-        }
-        selectedTemplate = nil
+        clearAgentChoice()
         selectDefaultAgent()
     }
 

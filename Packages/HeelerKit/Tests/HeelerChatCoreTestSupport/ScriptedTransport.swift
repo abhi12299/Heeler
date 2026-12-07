@@ -640,11 +640,15 @@ package final actor ScriptedTransport: Transport {
 
     package func availableAgentKinds() async throws -> [SupportedAgentKind] {
         agentDiscoveryCount += 1
+        // The answer is the one scripted when the ask arrived, however long
+        // its gate holds it.
+        let kinds = availableKinds
+        let failure = agentDiscoveryFailure
         let gate = nextAgentDiscoveryGate
         nextAgentDiscoveryGate = nil
         await gate?.waitUntilOpen()
-        if let agentDiscoveryFailure { throw agentDiscoveryFailure }
-        return availableKinds
+        if let failure { throw failure }
+        return kinds
     }
 
     package func sessionSnapshot() async throws -> SessionSnapshot {
