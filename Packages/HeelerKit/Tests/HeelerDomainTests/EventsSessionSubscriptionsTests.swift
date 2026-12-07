@@ -170,25 +170,270 @@ struct EventsSessionSubscriptionsTests {
         await session.end()
     }
 
-    @Test func reconnectDropsProtocolDependentSubscriptionUntilFreshSnapshot() async throws {
-        let first = ScriptedTransport()
-        let replacement = ScriptedTransport()
-        let connector = SequencedTransportConnector([first, replacement])
-        let session = EventsSession(subscriptions: initial, connect: { try await connector.connect() }, keepalive: nil)
+    // MARK: Subscription seed
+
+    private var seeded: [EventSubscription] { updated + [.global(.workspaceReordered)] }
+
+    /// Connects on `first`, installs `seeded` as a snapshot would, and
+    /// suspends, leaving the session holding that set for its next connection.
+    private func suspendedSessionHoldingASeed(
+        connect: @escaping @Sendable () async throws -> any Transport
+    ) async -> (EventsSession, AsyncStream<EventsSessionUpdate>.Iterator) {
+        let session = EventsSession(
+            subscriptions: initial,
+            connect: connect,
+            reconnectPolicy: ReconnectPolicy(
+                initialDelay: .milliseconds(10), multiplier: 2, maxDelay: .milliseconds(50)),
+            keepalive: nil)
         var updates = session.updates.makeAsyncIterator()
         await session.resume()
         #expect(await updates.next() == .status(.connecting))
         #expect(await updates.next() == .status(.connected))
-        await session.updateSubscriptions(updated + [.global(.workspaceReordered)])
+        await session.updateSubscriptions(seeded)
         #expect(await updates.next() == .status(.connected))
-        #expect(await first.capturedSubscriptions.last == updated + [.global(.workspaceReordered)])
         await session.suspend()
         #expect(await updates.next() == .status(.suspended))
+        return (session, updates)
+    }
+
+    /// The set a connection ended with seeds the next one. When the Host's
+    /// panes did not change while the app was away, the snapshot asks for the
+    /// set already installed and the connection costs one subscribe.
+    @Test func aNewConnectionSubscribesWithTheSetTheLastOneEndedWith() async throws {
+        let first = ScriptedTransport()
+        let replacement = ScriptedTransport()
+        let connector = SequencedTransportConnector([first, replacement])
+        let (session, heldUpdates) = await suspendedSessionHoldingASeed { try await connector.connect() }
+        #expect(await first.capturedSubscriptions.last == seeded)
+
+        var updates = heldUpdates
         await session.resume()
         #expect(await updates.next() == .status(.connecting))
         #expect(await updates.next() == .status(.connected))
-        #expect(await replacement.capturedSubscriptions == [initial])
+        #expect(await replacement.capturedSubscriptions == [seeded])
+
+        // The snapshot on the new connection derives the same set.
+        await session.updateSubscriptions(seeded)
+        #expect(await replacement.capturedSubscriptions == [seeded])
         await session.end()
+    }
+
+    /// herdr fails the whole request for one exited pane. A stale seed costs
+    /// that one attempt: the new connection is kept and carries the retry.
+    @Test func aSeededPaneThatExitedWhileAwayFallsBackOnTheSameConnection() async throws {
+        let first = ScriptedTransport()
+        let replacement = ScriptedTransport()
+        await replacement.setMissingPanes(["w1:p1"])
+        let connector = SequencedTransportConnector([first, replacement])
+        let (session, heldUpdates) = await suspendedSessionHoldingASeed { try await connector.connect() }
+
+        var updates = heldUpdates
+        await session.resume()
+        #expect(await updates.next() == .status(.connecting))
+        #expect(await updates.next() == .status(.connected))
+        #expect(await replacement.capturedSubscriptions == [seeded, initial])
+        #expect(await connector.connectCount == 2, "a stale seed must not cost a second dial")
+        #expect(await !replacement.isClosed)
+        await session.end()
+    }
+
+    /// A Host that came back on an older herdr refuses `workspace.reordered`.
+    /// Whatever the refusal says, a seed the Host will not take is dropped.
+    @Test func aSeedTheHostRefusesFallsBackOnTheSameConnection() async throws {
+        let first = ScriptedTransport()
+        let replacement = ScriptedTransport()
+        await replacement.setRefusedSubscriptions([.global(.workspaceReordered)])
+        let connector = SequencedTransportConnector([first, replacement])
+        let (session, heldUpdates) = await suspendedSessionHoldingASeed { try await connector.connect() }
+
+        var updates = heldUpdates
+        await session.resume()
+        #expect(await updates.next() == .status(.connecting))
+        #expect(await updates.next() == .status(.connected))
+        #expect(await replacement.capturedSubscriptions == [seeded, initial])
+        #expect(await connector.connectCount == 2, "a refused seed must not cost a second dial")
+        #expect(await !replacement.isClosed)
+        await session.end()
+    }
+
+    /// A seeded subscribe that fails without an answer goes through the
+    /// ordinary reconnect, and the attempt after it no longer carries the seed.
+    @Test func aSeedWhoseSubscribeFailsAtTheLinkIsNotSentAgain() async throws {
+        let first = ScriptedTransport()
+        let replacement = ScriptedTransport()
+        await replacement.failNextSubscription(with: .channelFailed(detail: "remote closed"))
+        let connector = SequencedTransportConnector([first, replacement])
+        let (session, heldUpdates) = await suspendedSessionHoldingASeed { try await connector.connect() }
+
+        var updates = heldUpdates
+        await session.resume()
+        #expect(await updates.next() == .status(.connecting))
+        guard case .status(.reconnecting) = await updates.next() else {
+            Issue.record("a subscribe that fails at the link should reconnect")
+            return
+        }
+        #expect(await updates.next() == .status(.connected))
+        #expect(await replacement.capturedSubscriptions == [seeded, initial])
+        await session.end()
+    }
+
+    /// The ping that proves a new connection can fail beside the subscribe.
+    /// That connection is closed without saying why the seed failed, so the
+    /// next one starts from the baseline.
+    @Test func aSeedThatFailsBesideTheConnectionProbeIsNotSentAgain() async throws {
+        let first = ScriptedTransport()
+        let broken = ScriptedTransport()
+        let healthy = ScriptedTransport()
+        await broken.failPing(atCall: 1, with: .sshUnreachable(detail: "link dropped"))
+        await broken.failNextSubscription(with: .channelFailed(detail: "remote closed"))
+        let connector = SequencedTransportConnector([first, broken, healthy])
+        let (session, heldUpdates) = await suspendedSessionHoldingASeed { try await connector.connect() }
+
+        var updates = heldUpdates
+        await session.resume()
+        #expect(await updates.next() == .status(.connecting))
+        guard case .status(.reconnecting) = await updates.next() else {
+            Issue.record("a failed connection probe should reconnect")
+            return
+        }
+        #expect(await updates.next() == .status(.connected))
+        #expect(await broken.capturedSubscriptions == [seeded])
+        #expect(await broken.isClosed)
+        #expect(await healthy.capturedSubscriptions == [initial])
+        await session.end()
+    }
+
+    /// A dial that never reached the Host says nothing about the seed.
+    @Test func aFailedDialKeepsTheSeedForTheNextAttempt() async throws {
+        let first = ScriptedTransport()
+        let replacement = ScriptedTransport()
+        let dials = AttemptCounter()
+        let (session, heldUpdates) = await suspendedSessionHoldingASeed {
+            switch dials.count.withLock({ $0 += 1; return $0 }) {
+            case 1: return first
+            case 2: throw TransportError.sshUnreachable(detail: "no route to host")
+            default: return replacement
+            }
+        }
+
+        var updates = heldUpdates
+        await session.resume()
+        #expect(await updates.next() == .status(.connecting))
+        guard case .status(.reconnecting) = await updates.next() else {
+            Issue.record("a failed dial should reconnect")
+            return
+        }
+        #expect(await updates.next() == .status(.connected))
+        #expect(await replacement.capturedSubscriptions == [seeded])
+        await session.end()
+    }
+
+    @MainActor private func makeProjection(session: EventsSession) -> HostConsoleProjection {
+        HostConsoleProjection(
+            host: .fixture(), session: session, snapshotRetryDelay: .milliseconds(10)
+        ) {}
+    }
+
+    /// The whole return from background: one subscribe and one snapshot on the
+    /// new connection when the Host's panes are the ones the app left.
+    @MainActor @Test func aReturnToUnchangedPanesTakesOneSubscribeAndOneSnapshot() async throws {
+        let snapshot = SessionSnapshot.fixture(agents: [.fixture(paneID: "w1:p1")], protocolVersion: 19)
+        let first = ScriptedTransport(snapshot: snapshot)
+        let replacement = ScriptedTransport(snapshot: snapshot)
+        let connector = SequencedTransportConnector([first, replacement])
+        let globals = HostConsoleProjection.subscriptions(paneIDs: [])
+        let full = HostConsoleProjection.subscriptions(paneIDs: ["w1:p1"], protocolVersion: 19)
+        let session = EventsSession(
+            subscriptions: globals, connect: { try await connector.connect() }, keepalive: nil)
+        let projection = makeProjection(session: session)
+        projection.start(isActive: true)
+        try await waitUntil("the first connection should install the pane set") {
+            let fetched = await first.snapshotFetchCount
+            return await first.capturedSubscriptions == [globals, full] && fetched == 2
+        }
+
+        await projection.suspend()
+        await projection.resume()
+        try await waitUntil("the new connection should deliver its snapshot") {
+            let settled = await MainActor.run {
+                !projection.isAwaitingSnapshot && projection.status == .connected
+            }
+            return await replacement.snapshotFetchCount >= 1 && settled
+        }
+        // A resubscribe would follow the snapshot at once; give it room to show.
+        try await Task.sleep(for: .milliseconds(300))
+
+        #expect(await replacement.capturedSubscriptions == [full])
+        #expect(await replacement.snapshotFetchCount == 1)
+        #expect(await replacement.snapshotHadLiveSubscription == [true])
+        projection.end()
+    }
+
+    /// Panes that changed while the app was away still get their own
+    /// subscribe, and the snapshot that covers the gap it leaves.
+    @MainActor @Test func aReturnToChangedPanesResubscribesAndSnapshotsAgain() async throws {
+        let first = ScriptedTransport(
+            snapshot: .fixture(agents: [.fixture(paneID: "w1:p1")], protocolVersion: 19))
+        let replacement = ScriptedTransport(
+            snapshot: .fixture(
+                agents: [.fixture(paneID: "w1:p1"), .fixture(paneID: "w1:p2")], protocolVersion: 19))
+        let connector = SequencedTransportConnector([first, replacement])
+        let globals = HostConsoleProjection.subscriptions(paneIDs: [])
+        let before = HostConsoleProjection.subscriptions(paneIDs: ["w1:p1"], protocolVersion: 19)
+        let after = HostConsoleProjection.subscriptions(
+            paneIDs: ["w1:p1", "w1:p2"], protocolVersion: 19)
+        let session = EventsSession(
+            subscriptions: globals, connect: { try await connector.connect() }, keepalive: nil)
+        let projection = makeProjection(session: session)
+        projection.start(isActive: true)
+        try await waitUntil("the first connection should install the pane set") {
+            let fetched = await first.snapshotFetchCount
+            return await first.capturedSubscriptions == [globals, before] && fetched == 2
+        }
+
+        await projection.suspend()
+        await projection.resume()
+        try await waitUntil("the changed pane set should be installed and snapshotted") {
+            let fetched = await replacement.snapshotFetchCount
+            return await replacement.capturedSubscriptions == [before, after] && fetched == 2
+        }
+        #expect(projection.agentsByPane.keys.sorted() == ["w1:p1", "w1:p2"])
+        projection.end()
+    }
+
+    /// A pane that exited while the app was away: the stale seed is refused,
+    /// the Host still connects, and the snapshot installs the panes left.
+    @MainActor @Test func aReturnToAnExitedPaneStillConnectsAndConverges() async throws {
+        let first = ScriptedTransport(
+            snapshot: .fixture(
+                agents: [.fixture(paneID: "w1:p1"), .fixture(paneID: "w1:p2")], protocolVersion: 19))
+        let replacement = ScriptedTransport(
+            snapshot: .fixture(agents: [.fixture(paneID: "w1:p2")], protocolVersion: 19))
+        await replacement.setMissingPanes(["w1:p1"])
+        let connector = SequencedTransportConnector([first, replacement])
+        let globals = HostConsoleProjection.subscriptions(paneIDs: [])
+        let before = HostConsoleProjection.subscriptions(
+            paneIDs: ["w1:p1", "w1:p2"], protocolVersion: 19)
+        let after = HostConsoleProjection.subscriptions(paneIDs: ["w1:p2"], protocolVersion: 19)
+        let session = EventsSession(
+            subscriptions: globals, connect: { try await connector.connect() }, keepalive: nil)
+        let projection = makeProjection(session: session)
+        projection.start(isActive: true)
+        try await waitUntil("the first connection should install the pane set") {
+            let fetched = await first.snapshotFetchCount
+            return await first.capturedSubscriptions == [globals, before] && fetched == 2
+        }
+
+        await projection.suspend()
+        await projection.resume()
+        try await waitUntil("the Host should connect and install the panes left") {
+            let fetched = await replacement.snapshotFetchCount
+            return await replacement.capturedSubscriptions == [before, globals, after] && fetched == 2
+        }
+        #expect(await connector.connectCount == 2)
+        #expect(projection.status == .connected)
+        #expect(projection.agentsByPane.keys.sorted() == ["w1:p2"])
+        projection.end()
     }
 
     @Test func successfulConnectPingPublishesRoundTripLatency() async throws {
@@ -900,10 +1145,10 @@ struct EventsSessionSubscriptionsTests {
         await session.end()
     }
 
-    /// The pane set is snapshot-derived, so it cannot outlive the connection
-    /// it was taken on: a pane that dies while the Host is offline would
-    /// otherwise wedge every reconnect forever.
-    @Test func aDroppedConnectionDiscardsThePaneSubscriptions() async throws {
+    /// The pane set is snapshot-derived, so a reconnect offers it once and
+    /// no more: a pane that dies while the Host is offline would otherwise
+    /// wedge every reconnect forever.
+    @Test func aDroppedConnectionDiscardsPaneSubscriptionsTheHostRefuses() async throws {
         let transport = ScriptedTransport()
         let session = makeSession(transport: transport)
         var updates = session.updates.makeAsyncIterator()
@@ -923,14 +1168,14 @@ struct EventsSessionSubscriptionsTests {
             return
         }
         #expect(await updates.next() == .status(.connected))
-        #expect(await transport.capturedSubscriptions == [initial, updated, initial])
+        #expect(await transport.capturedSubscriptions == [initial, updated, updated, initial])
 
         await session.end()
     }
 
     /// The same guarantee for the explicit Reconnect button, which winds the
     /// session down rather than reconnecting in place.
-    @Test func retryAfterADeadPaneDiscardsThePaneSubscriptions() async throws {
+    @Test func retryAfterADeadPaneDiscardsPaneSubscriptionsTheHostRefuses() async throws {
         let transport = ScriptedTransport()
         let session = makeSession(transport: transport)
         var updates = session.updates.makeAsyncIterator()
@@ -946,7 +1191,7 @@ struct EventsSessionSubscriptionsTests {
 
         #expect(await updates.next() == .status(.connecting))
         #expect(await updates.next() == .status(.connected))
-        #expect(await transport.capturedSubscriptions == [initial, updated, initial])
+        #expect(await transport.capturedSubscriptions == [initial, updated, updated, initial])
 
         await session.end()
     }
